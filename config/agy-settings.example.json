@@ -1,0 +1,32 @@
+{
+  "enableTerminalSandbox": true,
+  "permissions": {
+    "allow": [
+      "mcp(qqbot/qq_send_text)",
+      "mcp(qqbot/qq_send_image)",
+      "mcp(qqbot/qq_send_file)",
+      "mcp(qqbot/qq_generate_image)",
+      "mcp(qqbot/qq_recall_message)",
+      "mcp(qqbot/qq_get_recent_messages)",
+      "mcp(qqbot/qq_send_typing)",
+      "mcp(qqbot/mw)",
+      "mcp(qqbot/qq_save_sticker)",
+      "mcp(qqbot/qq_list_stickers)",
+      "mcp(qqbot/web_fetch)"
+    ],
+    "deny": [
+      "read_url(localhost)",
+      "read_url(127.0.0.1)",
+      "read_url(::1)",
+      "read_url(0.0.0.0)",
+      "read_url(169.254.169.254)",
+      "read_file(/etc/agy-qqofficialbot)",
+      "read_file(.env)",
+      "read_file(../.env)"
+    ]
+  },
+  "toolPermission": "proceed-in-sandbox",
+  "trustedWorkspaces": [
+    "/opt/agy-qqofficialbot/workspace"
+  ]
+}

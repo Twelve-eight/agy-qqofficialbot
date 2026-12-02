@@ -1,0 +1,23 @@
+[Unit]
+Description=agy-qqofficialbot - Official Antigravity CLI to Tencent QQ Official Bot MCP bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qqbot
+Group=qqbot
+WorkingDirectory=/opt/agy-qqofficialbot
+EnvironmentFile=/etc/agy-qqofficialbot/env
+ExecStart=/usr/bin/node /opt/agy-qqofficialbot/src/bot.mjs
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Optional systemd hardening (adjust paths if using custom BOT_DATA_DIR/BOT_WORKSPACE_DIR)
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

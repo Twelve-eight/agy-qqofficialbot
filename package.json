@@ -1,0 +1,32 @@
+{
+  "name": "agy-qqofficialbot",
+  "version": "1.0.0",
+  "description": "Official Google Antigravity CLI (agy) to Tencent QQ Official Bot sandboxed MCP bridge with global single-session memory, quoted-message resolution, full backlog buffering (optional idle pruning), sticker vault, and SSRF-safe web_fetch.",
+  "type": "module",
+  "main": "src/bot.mjs",
+  "bin": {
+    "agy-qqofficialbot": "./src/bot.mjs"
+  },
+  "scripts": {
+    "start": "node src/bot.mjs",
+    "check": "node scripts/smoke-check.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "qqbot",
+    "qq-official-bot",
+    "tencent-qq",
+    "mcp",
+    "ai-agent",
+    "sandbox"
+  ],
+  "author": "Twelve-eight",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@tencent-connect/qqbot-nodejs": "^1.0.6"
+  }
+}
