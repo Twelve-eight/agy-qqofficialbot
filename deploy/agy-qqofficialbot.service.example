@@ -2,6 +2,8 @@
 Description=agy-qqofficialbot - Official Antigravity CLI to Tencent QQ Official Bot MCP bridge
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -9,15 +11,40 @@ User=qqbot
 Group=qqbot
 WorkingDirectory=/opt/agy-qqofficialbot
 EnvironmentFile=/etc/agy-qqofficialbot/env
+
+# Recommended: pass secrets via systemd LoadCredential instead of process environment variables
+# (keeps secrets out of /proc/<pid>/environ; src/bot.mjs reads CREDENTIALS_DIRECTORY automatically).
+# Pair this with `read_file(/run/credentials)` in agy settings.json (or separate UID/container isolation).
+# LoadCredential=qqbot_app_secret:/etc/agy-qqofficialbot/cred-qqbot-app-secret
+# LoadCredential=image_api_key:/etc/agy-qqofficialbot/cred-image-api-key
+# LoadCredential=mcp_auth_token:/etc/agy-qqofficialbot/cred-mcp-auth-token
+
 ExecStart=/usr/bin/node /opt/agy-qqofficialbot/src/bot.mjs
-Restart=always
-RestartSec=5
+
+# Do not tight-loop restart on fatal configuration errors (exit 1) or QQ ban/disable (exit 2)
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=1 2
 StandardOutput=journal
 StandardError=journal
 
-# Optional systemd hardening (adjust paths if using custom BOT_DATA_DIR/BOT_WORKSPACE_DIR)
+# Filesystem & kernel hardening:
+# `-` prefix avoids 226/NAMESPACE startup failures before directories exist.
+# Keep /home/qqbot/.gemini/antigravity-cli/settings.json root-owned (0644 root:root) so a compromised
+# model turn cannot edit its own sandbox configuration.
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-/opt/agy-qqofficialbot/data -/opt/agy-qqofficialbot/workspace -/home/qqbot/.gemini/antigravity-cli
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

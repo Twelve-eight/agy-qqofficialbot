@@ -1,5 +1,8 @@
+import crypto from "node:crypto";
 import dns from "node:dns/promises";
+import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -30,6 +33,24 @@ export function parseDotEnvText(raw) {
     out[key] = val;
   }
   return out;
+}
+
+/**
+ * Read a secret preferring systemd LoadCredential (CREDENTIALS_DIRECTORY/<credName>)
+ * before falling back to environment variables.
+ */
+export function loadSecretWithCredential(envKey, credName, env = process.env) {
+  const credDir = String(env?.CREDENTIALS_DIRECTORY || "").trim();
+  if (credDir && credName && /^[a-zA-Z0-9._-]+$/.test(credName)) {
+    const credPath = path.join(credDir, credName);
+    try {
+      if (fs.existsSync(credPath)) {
+        const val = fs.readFileSync(credPath, "utf8").trim();
+        if (val) return val;
+      }
+    } catch {}
+  }
+  return String(env?.[envKey] || "").trim();
 }
 
 /**
@@ -65,6 +86,117 @@ export function parseC2cLlmMode(raw) {
   return "off";
 }
 
+/**
+ * Normalize SESSION_SCOPE fail-closed: default "channel", optional "global".
+ */
+export function parseSessionScope(raw) {
+  const scope = String(raw || "channel").trim().toLowerCase();
+  if (scope === "channel" || scope === "global") return scope;
+  return "channel";
+}
+
+/**
+ * Normalize MEMORY_WRITE_POLICY: empty -> "all", invalid explicit value -> "owner" (fail-closed).
+ */
+export function parseMemoryWritePolicy(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  if (!val) return "all";
+  if (val === "all" || val === "owner") return val;
+  return "owner";
+}
+
+const VALID_AGY_MODES = new Set(["accept-edits", "auto", "plan"]);
+export function parseAgyMode(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  if (!val) return { valid: true, value: "", warning: "" };
+  if (!VALID_AGY_MODES.has(val)) {
+    return {
+      valid: false,
+      value: "",
+      warning: `Invalid AGY_MODE="${raw}". Allowed values: accept-edits, auto, plan`,
+    };
+  }
+  const warning =
+    val === "auto"
+      ? 'AGY_MODE="auto" relaxes confirmation outside the terminal sandbox; avoid in untrusted groups.'
+      : "";
+  return { valid: true, value: val, warning };
+}
+
+const VALID_AGY_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+export function parseAgyEffort(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  if (!val) return { valid: true, value: "", warning: "" };
+  if (!VALID_AGY_EFFORTS.has(val)) {
+    return {
+      valid: false,
+      value: "",
+      warning: `Invalid AGY_EFFORT="${raw}". Allowed values: low, medium, high, xhigh, max`,
+    };
+  }
+  return { valid: true, value: val, warning: "" };
+}
+
+export function parseCsvSet(raw, { stripPrefix = "" } = {}) {
+  const out = new Set();
+  for (const part of String(raw || "").split(",")) {
+    let v = part.trim();
+    if (!v) continue;
+    if (stripPrefix && v.startsWith(stripPrefix)) {
+      v = v.slice(stripPrefix.length).trim();
+    }
+    if (v) out.add(v);
+  }
+  return out;
+}
+
+/**
+ * Parse CROSS_CHAT_READ_ALLOW policy ("group:A->group:B|group:C;group:A->group:D")
+ * merging multiple rules for the same source key without overwriting.
+ */
+export function parseCrossChatReadAllow(raw) {
+  const map = new Map();
+  for (const rule of String(raw || "").split(";")) {
+    const trimmed = rule.trim();
+    if (!trimmed) continue;
+    const arrow = trimmed.indexOf("->");
+    if (arrow <= 0) continue;
+    const src = trimmed.slice(0, arrow).trim();
+    const targets = trimmed
+      .slice(arrow + 2)
+      .split(/[|,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (src && targets.length > 0) {
+      if (!map.has(src)) map.set(src, new Set());
+      const set = map.get(src);
+      for (const t of targets) set.add(t);
+    }
+  }
+  return map;
+}
+
+export function isLoopbackHost(host) {
+  const clean = String(host || "").replace(/^\[|\]$/g, "").trim().toLowerCase();
+  if (clean === "localhost" || clean === "::1") return true;
+  if (net.isIP(clean) === 4 && clean.startsWith("127.")) return true;
+  return false;
+}
+
+export function buildAllowedMcpHosts(mcpHost, extraAllowedHosts = []) {
+  const allowed = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+  const addHost = (raw) => {
+    const h = String(raw || "").trim().toLowerCase();
+    if (!h || h === "0.0.0.0" || h === "::" || h === "[::]") return;
+    const bare = h.replace(/^\[|\]$/g, "");
+    allowed.add(bare);
+    if (bare.includes(":")) allowed.add(`[${bare}]`);
+  };
+  addHost(mcpHost);
+  for (const h of extraAllowedHosts || []) addHost(h);
+  return allowed;
+}
+
 export function isPrivateIpv4(ip) {
   const parts = String(ip || "").split(".").map((n) => Number(n));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
@@ -74,6 +206,7 @@ export function isPrivateIpv4(ip) {
   if (a === 169 && b === 254) return true; // Link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 6to4 relay anycast (RFC 7526)
   if (a === 192 && b === 168) return true;
   if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
@@ -116,7 +249,9 @@ function hextetsToIpv4(hi, lo) {
 }
 
 export function isPrivateIp(host) {
-  const clean = String(host || "").replace(/^\[|\]$/g, "").trim();
+  const cleanRaw = String(host || "").replace(/^\[|\]$/g, "").trim();
+  const zoneIdx = cleanRaw.indexOf("%");
+  const clean = zoneIdx >= 0 ? cleanRaw.slice(0, zoneIdx) : cleanRaw;
   const ipKind = net.isIP(clean);
   if (ipKind === 4) return isPrivateIpv4(clean);
   if (ipKind !== 6) return false;
@@ -127,7 +262,7 @@ export function isPrivateIp(host) {
   const first6Zero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
   if (first6Zero && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
 
-  // ::/96 IPv4-compatible IPv6 (e.g. ::127.0.0.1 -> ::7f00:1)
+  // ::/96 IPv4-compatible IPv6
   if (first6Zero) {
     return isPrivateIpv4(hextetsToIpv4(h[6], h[7]));
   }
@@ -146,6 +281,8 @@ export function isPrivateIp(host) {
       return isPrivateIpv4(hextetsToIpv4(h[6], h[7]));
     }
   }
+  // 2001:0000::/32 Teredo (RFC 4380) — block entire tunneling range to prevent embedded IPv4 SSRF
+  if (h[0] === 0x2001 && h[1] === 0x0000) return true;
   // 2002::/16 6to4 (embedded IPv4 in h[1], h[2])
   if (h[0] === 0x2002) {
     if (isPrivateIpv4(hextetsToIpv4(h[1], h[2]))) return true;
@@ -184,8 +321,13 @@ export function assertSafePublicUrl(rawUrl, { httpsOnly = false } = {}) {
   if (parsed.username || parsed.password) {
     throw new Error("URLs containing credentials are not allowed");
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, "");
+  // Strip trailing DNS root dot from both validated host and returned URL so `--resolve` keys always match (fixes M5)
+  const host = rawHost.replace(/\.+$/, "").toLowerCase();
   if (!host) throw new Error("Missing URL hostname");
+  if (rawHost !== host && !net.isIP(host)) {
+    parsed.hostname = host;
+  }
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
@@ -205,20 +347,20 @@ export function assertSafePublicUrl(rawUrl, { httpsOnly = false } = {}) {
 
 /**
  * Validate URL syntactically and resolve DNS records (all A/AAAA), rejecting any private/loopback IP.
- * Returns { url, host, port, pinnedIp } so direct curl calls can pin `--resolve host:port:ip`
- * to prevent DNS rebinding.
+ * Returns { url, host, port, pinnedIp, family } with canonicalized URL matching `host` for IP pinning.
  */
 export async function resolveAndValidatePublicUrl(rawUrl, { httpsOnly = false, lookup = dns.lookup } = {}) {
   const safeUrl = assertSafePublicUrl(rawUrl, { httpsOnly });
   const parsed = new URL(safeUrl);
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
 
-  if (net.isIP(host)) {
+  const ipVer = net.isIP(host);
+  if (ipVer) {
     if (isPrivateIp(host)) {
       throw new Error(`Blocked private/loopback IP: ${host}`);
     }
-    return { url: safeUrl, host, port, pinnedIp: host };
+    return { url: safeUrl, host, port, pinnedIp: host, family: ipVer };
   }
 
   let records;
@@ -236,44 +378,151 @@ export async function resolveAndValidatePublicUrl(rawUrl, { httpsOnly = false, l
       throw new Error(`Blocked DNS resolution to private/loopback IP (${host} -> ${addr || "unknown"})`);
     }
   }
-  return { url: safeUrl, host, port, pinnedIp: records[0].address };
+  const first = records[0];
+  const fam = first.family || net.isIP(first.address) || 4;
+  return { url: safeUrl, host, port, pinnedIp: first.address, family: fam };
 }
 
-const SENSITIVE_ENV_EXACT = new Set([
-  "QQBOT_APP_ID",
-  "QQBOT_APP_SECRET",
-  "IMAGE_API_KEY",
-  "IMAGE_API_BASE",
-  "IMAGE_API_MODEL",
-  "OWNER_OPENIDS",
-  "ENV_FILE",
-  "BOT_DATA_DIR",
-  "BOT_WORKSPACE_DIR",
-  "BOT_SYSTEM_PROMPT_FILE",
-  "MCP_AUTH_TOKEN",
-]);
+/**
+ * Strip query string, fragment, and userinfo before writing URLs into operational logs.
+ */
+export function sanitizeUrlForLog(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    const pathname = u.pathname.length > 96 ? u.pathname.slice(0, 96) + "..." : u.pathname;
+    return `${u.protocol}//${u.host}${pathname}`;
+  } catch {
+    return "(invalid-url)";
+  }
+}
 
 /**
- * Build a sanitized child environment with case-insensitive stripping of bot secrets
- * (preventing Windows process.env case-sensitivity bypasses).
+ * Format a curl stdin config (`curl --config -`) so proxy URLs with credentials never appear in argv / ps.
  */
-export function buildSafeChildEnv(baseEnv, { proxy = "", includeProxy = true } = {}) {
+export function buildCurlProxyConfig(proxyUrl) {
+  const clean = String(proxyUrl || "").trim();
+  if (!clean) return "";
+  if (/[\r\n\0]/.test(clean)) {
+    throw new Error("Invalid proxy URL containing control characters");
+  }
+  const escaped = clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `proxy = "${escaped}"\n`;
+}
+
+// Strict allowlist for child process environment variables.
+const CHILD_ENV_ALLOW_EXACT = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LANGUAGE",
+  "TERM",
+  "COLORTERM",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_RUNTIME_DIR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "NO_PROXY",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "PATHEXT",
+  "OS",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+  "PROGRAMFILES",
+  "PROGRAMDATA",
+]);
+
+const NEVER_FORWARD_ENV_PREFIXES = ["QQBOT_", "IMAGE_API_", "BOT_", "MCP_"];
+
+const NEVER_FORWARD_ENV_EXACT = new Set([
+  "OWNER_OPENIDS",
+  "ALLOWED_GROUPS",
+  "BLOCKED_OPENIDS",
+  "ENV_FILE",
+  "CREDENTIALS_DIRECTORY",
+  "AGY_PROXY",
+]);
+
+function isExplicitlyDeniedEnvKey(upperKey) {
+  if (NEVER_FORWARD_ENV_EXACT.has(upperKey)) return true;
+  return NEVER_FORWARD_ENV_PREFIXES.some((prefix) => upperKey.startsWith(prefix));
+}
+
+function mergeNoProxyLoopback(existingRaw, extraHosts = []) {
+  const required = ["127.0.0.1", "localhost", "::1"];
+  for (const h of extraHosts) {
+    const clean = String(h || "").replace(/^\[|\]$/g, "").trim();
+    if (clean && clean !== "0.0.0.0" && clean !== "::") required.push(clean);
+  }
+  const existing = String(existingRaw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const seen = new Set(existing.map((s) => s.toLowerCase()));
+  for (const r of required) {
+    if (!seen.has(r.toLowerCase())) {
+      existing.push(r);
+      seen.add(r.toLowerCase());
+    }
+  }
+  return existing.join(",");
+}
+
+/**
+ * Build a minimal allowlisted child environment (case-insensitive) and ALWAYS guarantee
+ * loopback/MCP host exemption in NO_PROXY + no_proxy (fixes S2 & M8).
+ */
+export function buildSafeChildEnv(
+  baseEnv,
+  { proxy = "", includeProxy = true, extraAllow = [], noProxyHosts = [] } = {}
+) {
+  const extraSet = new Set(
+    (Array.isArray(extraAllow) ? extraAllow : [...(extraAllow || [])])
+      .map((k) => String(k || "").trim().toUpperCase())
+      .filter(Boolean)
+  );
   const env = {};
+  let existingNoProxy = "";
   for (const [k, v] of Object.entries(baseEnv || {})) {
     if (v === undefined) continue;
     const upper = k.toUpperCase();
-    if (SENSITIVE_ENV_EXACT.has(upper) || upper.startsWith("QQBOT_") || upper.startsWith("IMAGE_API_")) {
+    if (isExplicitlyDeniedEnvKey(upper)) continue;
+    if (upper === "NO_PROXY") {
+      if (String(v).trim()) existingNoProxy = existingNoProxy ? `${existingNoProxy},${v}` : String(v);
       continue;
     }
-    if (!includeProxy && (upper === "HTTP_PROXY" || upper === "HTTPS_PROXY" || upper === "ALL_PROXY")) {
-      continue;
+    const isLocale = upper.startsWith("LC_");
+    const isProxyKey = upper === "HTTP_PROXY" || upper === "HTTPS_PROXY" || upper === "ALL_PROXY";
+    if (isProxyKey && !includeProxy) continue;
+    if (
+      CHILD_ENV_ALLOW_EXACT.has(upper) ||
+      isLocale ||
+      (isProxyKey && includeProxy) ||
+      extraSet.has(upper)
+    ) {
+      env[k] = v;
     }
-    env[k] = v;
   }
   if (includeProxy) {
-    if (!Object.keys(env).some((k) => k.toUpperCase() === "NO_PROXY")) {
-      env.NO_PROXY = "127.0.0.1,localhost";
-    }
+    const mergedNoProxy = mergeNoProxyLoopback(existingNoProxy, noProxyHosts);
+    env.NO_PROXY = mergedNoProxy;
+    env.no_proxy = mergedNoProxy;
     if (proxy) {
       for (const k of Object.keys(env)) {
         const u = k.toUpperCase();
@@ -288,15 +537,512 @@ export function buildSafeChildEnv(baseEnv, { proxy = "", includeProxy = true } =
 }
 
 /**
- * Case-aware containment check (case-insensitive on win32) for resolved real paths.
+ * Cross-platform containment check for resolved real paths (fail-closed on empty inputs).
  */
 export function isPathInsideDir(targetRealPath, rootRealPath, platform = process.platform) {
+  const tRaw = typeof targetRealPath === "string" ? targetRealPath.trim() : "";
+  const rRaw = typeof rootRealPath === "string" ? rootRealPath.trim() : "";
+  if (!tRaw || !rRaw) return false;
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
   const norm = (p) => {
-    const resolved = path.resolve(p);
+    const resolved = pathMod.resolve(p);
     return platform === "win32" ? resolved.toLowerCase() : resolved;
   };
-  const target = norm(targetRealPath);
-  const root = norm(rootRealPath);
-  const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+  const target = norm(tRaw);
+  const root = norm(rRaw);
+  const rootPrefix = root.endsWith(pathMod.sep) ? root : root + pathMod.sep;
   return target === root || target.startsWith(rootPrefix);
+}
+
+/**
+ * Detect supported image format strictly from magic bytes (JPEG, PNG, GIF, WEBP).
+ */
+export function detectImageExtByMagic(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return ".jpg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return ".png";
+  const head6 = buf.subarray(0, 6).toString("ascii");
+  if (head6 === "GIF87a" || head6 === "GIF89a") return ".gif";
+  if (buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return ".webp";
+  }
+  return null;
+}
+
+/**
+ * Constant-time token comparison via SHA-256 digest normalization.
+ */
+export function timingSafeTokenEqual(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string" || !expected) return false;
+  const a = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Validate MCP HTTP request Host, Origin (when present), and Bearer authentication token.
+ */
+export function validateMcpHttpRequest(req, { allowedHosts, authToken = "" } = {}) {
+  const hostHdr = String(req?.headers?.host || "").trim();
+  if (!hostHdr) {
+    return { ok: false, code: 403, msg: "Missing Host header" };
+  }
+  const bareHost = hostHdr.startsWith("[")
+    ? hostHdr.slice(0, hostHdr.indexOf("]") + 1).toLowerCase()
+    : hostHdr.split(":")[0].toLowerCase();
+  if (!allowedHosts || !allowedHosts.has(bareHost)) {
+    return { ok: false, code: 403, msg: "Forbidden host" };
+  }
+
+  const origin = req?.headers?.origin;
+  if (origin !== undefined) {
+    try {
+      const o = new URL(String(origin));
+      const oh = o.hostname.toLowerCase();
+      if (!allowedHosts.has(oh) && !allowedHosts.has(`[${oh}]`)) {
+        return { ok: false, code: 403, msg: "Forbidden origin" };
+      }
+    } catch {
+      return { ok: false, code: 403, msg: "Forbidden origin" };
+    }
+  }
+
+  if (authToken) {
+    const auth = String(req?.headers?.authorization || "");
+    if (!auth.startsWith("Bearer ")) {
+      return { ok: false, code: 401, msg: "Unauthorized" };
+    }
+    const provided = auth.slice(7);
+    if (!timingSafeTokenEqual(provided, authToken)) {
+      return { ok: false, code: 401, msg: "Unauthorized" };
+    }
+  }
+  return { ok: true };
+}
+
+const CONTROL_AND_NEWLINE_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
+
+export function sanitizeNickname(raw, maxLen = 24) {
+  const cleaned = String(raw || "")
+    .replace(CONTROL_AND_NEWLINE_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(cleaned).slice(0, maxLen).join("").trim();
+}
+
+export function sanitizePromptText(raw, maxLen = 4000) {
+  const cleaned = String(raw || "")
+    .replace(CONTROL_AND_NEWLINE_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(cleaned);
+  if (chars.length <= maxLen) return cleaned;
+  return chars.slice(0, maxLen).join("") + "…[trimmed]";
+}
+
+/**
+ * Strip dangerous control/BiDi characters from multi-line memory text while preserving normal newlines.
+ */
+export function sanitizeMultilineUntrusted(raw) {
+  return String(raw || "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ");
+}
+
+/**
+ * Split text into chunks without splitting UTF-16 surrogate pairs.
+ */
+export function chunkTextSafe(text, maxLen) {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  const cap = Math.max(2, Math.floor(maxLen || 1800));
+  if (clean.length <= cap) return [clean];
+  const parts = [];
+  let rest = clean;
+  while (rest.length > cap) {
+    let cut = rest.lastIndexOf("\n", cap);
+    if (cut < cap * 0.5) cut = cap;
+    const prevCode = rest.charCodeAt(cut - 1);
+    const nextCode = rest.charCodeAt(cut);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+      cut -= 1;
+    }
+    if (cut <= 0) cut = Math.min(2, rest.length);
+    const head = rest.slice(0, cut).trim();
+    if (head) parts.push(head);
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+/**
+ * Trim oldest background items so serialized background section stays within maxBytes (UTF-8).
+ */
+export function trimBackgroundItemsByBytes(items, formatItem, maxBytes) {
+  if (!Array.isArray(items) || items.length === 0 || !maxBytes || maxBytes <= 0) {
+    return { kept: items || [], droppedCount: 0, totalBytes: 0 };
+  }
+  const keptRev = [];
+  let totalBytes = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const rendered = String(formatItem(items[i], i) || "");
+    const b = Buffer.byteLength(rendered, "utf8") + 1;
+    if (totalBytes + b > maxBytes) break;
+    totalBytes += b;
+    keptRev.push(items[i]);
+  }
+  const kept = keptRev.reverse();
+  return { kept, droppedCount: items.length - kept.length, totalBytes };
+}
+
+export function redactIdForLog(id) {
+  const s = String(id || "").trim();
+  if (!s) return "";
+  const hash = crypto.createHash("sha256").update(s).digest("hex").slice(0, 6);
+  return s.length <= 6 ? `${s.slice(0, 2)}..#${hash}` : `${s.slice(0, 4)}..#${hash}`;
+}
+
+/**
+ * Strict direct owner verification: ONLY checks raw incoming QQ author/sender IDs against OWNER_OPENIDS.
+ */
+export function isDirectOwner(msg, ownerOpenIds) {
+  if (!ownerOpenIds || ownerOpenIds.size === 0 || !msg) return false;
+  const rawAuthor = msg?.raw?.author || {};
+  const candidates = [
+    msg.senderId,
+    rawAuthor.member_openid,
+    rawAuthor.user_openid,
+    rawAuthor.union_openid,
+    rawAuthor.id,
+  ];
+  for (const c of candidates) {
+    const clean = typeof c === "string" ? c.trim() : "";
+    if (clean && ownerOpenIds.has(clean)) return true;
+  }
+  return false;
+}
+
+export function isOwnerPerson(person, ownerOpenIds) {
+  if (!ownerOpenIds || ownerOpenIds.size === 0 || !person) return false;
+  for (const k of person.identities || []) {
+    if (k.startsWith("oid:") && ownerOpenIds.has(k.slice(4))) return true;
+    if (k.startsWith("union:") && ownerOpenIds.has(k.slice(6))) return true;
+    if (k.startsWith("scoped:")) {
+      const parts = k.split(":");
+      const tail = parts[parts.length - 1];
+      if (tail && ownerOpenIds.has(tail)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Enforce group allowlist (fail-closed unless ALLOWED_GROUPS contains groupId or ALLOW_ALL_GROUPS=1)
+ * and user blocklist.
+ */
+export function checkGroupAccess({
+  kind,
+  groupId = "",
+  senderId = "",
+  unionOpenId = "",
+  allowedGroups = new Set(),
+  allowAllGroups = false,
+  blockedOpenIds = new Set(),
+}) {
+  const cleanSender = String(senderId || "").trim();
+  const cleanUnion = String(unionOpenId || "").trim();
+  if ((cleanSender && blockedOpenIds.has(cleanSender)) || (cleanUnion && blockedOpenIds.has(cleanUnion))) {
+    return { allowed: false, reason: "sender_blocked" };
+  }
+  if (kind !== "group") {
+    return { allowed: true, reason: "ok" };
+  }
+  const cleanGroup = String(groupId || "").trim();
+  if (allowedGroups.size > 0) {
+    if (allowedGroups.has(cleanGroup) || allowedGroups.has(`group:${cleanGroup}`)) {
+      return { allowed: true, reason: "allowlisted_group" };
+    }
+    return { allowed: false, reason: "group_not_in_allowlist" };
+  }
+  if (allowAllGroups) {
+    return { allowed: true, reason: "allow_all_groups" };
+  }
+  return { allowed: false, reason: "no_allowed_groups_configured" };
+}
+
+/**
+ * Per-(chatKey, senderId) sliding-window rate limiter.
+ */
+export function createInboundRateLimiter({ minIntervalMs = 15_000, maxPerHour = 20, windowMs = 3_600_000 } = {}) {
+  const buckets = new Map();
+  return {
+    checkAndRecord(chatKey, senderId, now = Date.now()) {
+      if (minIntervalMs <= 0 && maxPerHour <= 0) return { allowed: true };
+      const key = `${chatKey}:${senderId || "anon"}`;
+      const prev = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+      if (minIntervalMs > 0 && prev.length > 0 && now - prev[prev.length - 1] < minIntervalMs) {
+        const waitSec = Math.ceil((minIntervalMs - (now - prev[prev.length - 1])) / 1000);
+        buckets.set(key, prev);
+        return { allowed: false, reason: "cooldown", retryAfterSec: Math.max(1, waitSec) };
+      }
+      if (maxPerHour > 0 && prev.length >= maxPerHour) {
+        const oldest = prev[0];
+        const waitSec = Math.ceil((windowMs - (now - oldest)) / 1000);
+        buckets.set(key, prev);
+        return { allowed: false, reason: "window_limit", retryAfterSec: Math.max(1, waitSec) };
+      }
+      prev.push(now);
+      buckets.set(key, prev);
+      return { allowed: true };
+    },
+    prune(now = Date.now()) {
+      for (const [k, arr] of buckets) {
+        const fresh = arr.filter((ts) => now - ts < windowMs);
+        if (fresh.length === 0) buckets.delete(k);
+        else buckets.set(k, fresh);
+      }
+    },
+  };
+}
+
+const LINK_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"; // 32 unambiguous chars (40-bit entropy for 8 chars)
+const LINK_CODE_FORMAT_RE = /^[2-9A-HJ-NP-Z]{8}$/;
+
+/**
+ * Secure one-time /link code manager (fixes S1 & M6):
+ * - C2C-only code creation (never broadcast publicly in groups).
+ * - Group-only code consumption (one-way c2c -> group).
+ * - 8-char 40-bit code, 90s TTL, strict format validation inside consume(),
+ *   per-sender hourly failure lockout, and owner merge prohibition.
+ */
+export function createLinkCodeManager({ ttlMs = 90_000, maxFailsPerHour = 5 } = {}) {
+  const codes = new Map();
+  const failsBySender = new Map();
+
+  function prune(now = Date.now()) {
+    for (const [c, info] of codes) {
+      if (info.expiresAt <= now) codes.delete(c);
+    }
+    for (const [k, arr] of failsBySender) {
+      const fresh = arr.filter((ts) => now - ts < 3_600_000);
+      if (fresh.length === 0) failsBySender.delete(k);
+      else failsBySender.set(k, fresh);
+    }
+  }
+
+  function recordFail(senderKey, now) {
+    const arr = (failsBySender.get(senderKey) || []).filter((ts) => now - ts < 3_600_000);
+    arr.push(now);
+    failsBySender.set(senderKey, arr);
+    return arr.length;
+  }
+
+  function isSenderLockedOut(senderKey, now) {
+    const arr = (failsBySender.get(senderKey) || []).filter((ts) => now - ts < 3_600_000);
+    failsBySender.set(senderKey, arr);
+    return arr.length >= maxFailsPerHour;
+  }
+
+  function generateCodeString() {
+    const bytes = crypto.randomBytes(8);
+    let out = "";
+    for (let i = 0; i < 8; i++) {
+      out += LINK_ALPHABET[bytes[i] % LINK_ALPHABET.length];
+    }
+    return out;
+  }
+
+  return {
+    create({ pid, sourceChatKey, kind, senderId, isOwner, now = Date.now() }) {
+      prune(now);
+      if (kind !== "c2c") {
+        return {
+          ok: false,
+          code: "group_disallowed",
+          reason:
+            "为防止同群他人冒领绑定码，请勿在群里生成。请先在私聊中发送 /link 获取一次性绑定码，再回到本群发送 @机器人 /link <绑定码>。",
+        };
+      }
+      if (isOwner) {
+        return {
+          ok: false,
+          code: "owner_disallowed",
+          reason:
+            "管理员身份（OWNER_OPENIDS）禁止参与 /link 跨群合并。如需在群里改显示名请用 /nick，如需在多个频道授权管理员指令请在 OWNER_OPENIDS 中直接配置对应 openid。",
+        };
+      }
+      for (const [existingCode, info] of codes) {
+        if (info.pid === pid) codes.delete(existingCode);
+      }
+      const code = generateCodeString();
+      codes.set(code, {
+        pid,
+        sourceChatKey,
+        creatorSenderId: senderId || "",
+        expiresAt: now + ttlMs,
+      });
+      return { ok: true, code, expiresInSec: Math.round(ttlMs / 1000) };
+    },
+
+    consume({ rawCode, currentPid, currentChatKey, kind, senderId, currentIsOwner, creatorIsOwnerFn, now = Date.now() }) {
+      prune(now);
+      const senderKey = `${kind}:${senderId || currentPid}`;
+      if (isSenderLockedOut(senderKey, now)) {
+        return { ok: false, code: "rate_limited", reason: "绑定尝试失败次数过多，请 1 小时后再试。" };
+      }
+      if (kind !== "group") {
+        recordFail(senderKey, now);
+        return {
+          ok: false,
+          code: "must_consume_in_group",
+          reason: "请在目标群聊中使用 @机器人 /link <绑定码> 完成绑定（不能在私聊里消费绑定码）。",
+        };
+      }
+      if (currentIsOwner) {
+        return {
+          ok: false,
+          code: "owner_disallowed",
+          reason: "管理员身份（OWNER_OPENIDS）禁止参与 /link 跨群合并。",
+        };
+      }
+      const normalized = String(rawCode || "").trim().toUpperCase();
+      if (!LINK_CODE_FORMAT_RE.test(normalized)) {
+        recordFail(senderKey, now);
+        return {
+          ok: false,
+          code: "invalid_format",
+          reason: "绑定码格式无效（应为私聊生成的 8 位字母数字码，不含 0/1/I/O）。",
+        };
+      }
+      const entry = codes.get(normalized);
+      if (!entry || entry.expiresAt <= now) {
+        codes.delete(normalized);
+        recordFail(senderKey, now);
+        return {
+          ok: false,
+          code: "invalid_or_expired",
+          reason: "绑定码无效或已过期（有效期 90 秒，请先在私聊重新发送 /link 获取）。",
+        };
+      }
+      if (typeof creatorIsOwnerFn === "function" && creatorIsOwnerFn(entry.pid)) {
+        codes.delete(normalized);
+        return { ok: false, code: "owner_disallowed", reason: "该绑定码关联管理员身份，已拒绝合并并作废。" };
+      }
+      codes.delete(normalized);
+      return {
+        ok: true,
+        targetPid: entry.pid,
+        sourcePid: currentPid,
+        already: entry.pid === currentPid,
+      };
+    },
+
+    prune,
+    size: () => codes.size,
+  };
+}
+
+function normalizeAuditPath(p, homeDir = os.homedir(), platform = process.platform) {
+  let s = String(p || "").trim();
+  if (!s) return "";
+  if (s === "~") s = homeDir;
+  else if (s.startsWith("~/") || s.startsWith("~\\")) s = path.join(homeDir, s.slice(2));
+  s = s.replace(/\\/g, "/").replace(/\/+$/, "");
+  return platform === "win32" ? s.toLowerCase() : s;
+}
+
+/**
+ * Fail-closed audit of ~/.gemini/antigravity-cli/settings.json (fixes S2 & M10).
+ */
+export function auditAgySettingsObject(
+  settings,
+  {
+    dataDir = "",
+    envFile = "",
+    oauthTokenPath = "",
+    agyCliHome = "",
+    credentialsDir = "/run/credentials",
+    homeDir = os.homedir(),
+    platform = process.platform,
+  } = {}
+) {
+  const errors = [];
+  const warnings = [];
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+    errors.push("agy settings.json is missing, unreadable, or invalid JSON (fail-closed).");
+    return { errors, warnings };
+  }
+  if (settings.enableTerminalSandbox !== true) {
+    errors.push("agy settings.json must explicitly set enableTerminalSandbox=true.");
+  }
+  const tp = String(settings.toolPermission || "").toLowerCase();
+  if (tp === "turbo") {
+    errors.push('agy settings.json has toolPermission="turbo" (bypasses sandbox & confirmation).');
+  }
+  const deny = Array.isArray(settings.permissions?.deny) ? settings.permissions.deny.map(String) : [];
+  for (const rule of deny) {
+    const m = rule.match(/^(read_file|write_file)\((.+)\)$/);
+    if (m) {
+      const p = m[2].trim();
+      const isAbs = p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+      if (!isAbs) {
+        errors.push(`Non-absolute file permission rule "${rule}" is invalid under sandbox; use an absolute path.`);
+      }
+    }
+  }
+
+  const hasActionCovering = (action, target) => {
+    if (!target) return true;
+    const normTarget = normalizeAuditPath(target, homeDir, platform);
+    return deny.some((r) => {
+      const m = r.match(new RegExp(`^${action}\\((.+)\\)$`));
+      if (!m) return false;
+      const rulePath = normalizeAuditPath(m[1], homeDir, platform);
+      return rulePath && (normTarget === rulePath || normTarget.startsWith(rulePath + "/"));
+    });
+  };
+
+  if (dataDir && !hasActionCovering("read_file", dataDir)) {
+    errors.push(`agy settings.json permissions.deny must include read_file covering BOT_DATA_DIR (${dataDir}).`);
+  }
+  if (oauthTokenPath && !hasActionCovering("read_file", oauthTokenPath)) {
+    errors.push(`agy settings.json permissions.deny must include read_file covering OAuth token (${oauthTokenPath}).`);
+  }
+  if (envFile && !hasActionCovering("read_file", envFile)) {
+    warnings.push(`agy settings.json permissions.deny does not cover ENV_FILE (${envFile}).`);
+  }
+  if (agyCliHome && !hasActionCovering("write_file", agyCliHome)) {
+    warnings.push(`agy settings.json permissions.deny should include write_file covering ${agyCliHome} (prevents self-editing settings.json/MCP config).`);
+  }
+  if (platform === "linux" && credentialsDir && !hasActionCovering("read_file", credentialsDir)) {
+    warnings.push(`agy settings.json permissions.deny should include read_file(${credentialsDir}) when using systemd LoadCredential.`);
+  }
+  return { errors, warnings };
+}
+
+/**
+ * Evaluate Linux user-namespace availability required for `agy --sandbox` (fail-closed if both probes unavailable).
+ */
+export function checkLinuxUsernsPreflight({ platform = process.platform, maxUserNsText = null, unshareOk = null } = {}) {
+  if (platform !== "linux") {
+    return { ok: true, warnings: [], errors: [] };
+  }
+  const errors = [];
+  const warnings = [];
+  let maxNsValid = null;
+  if (maxUserNsText !== null && maxUserNsText !== undefined) {
+    const n = Number(String(maxUserNsText).trim());
+    if (Number.isFinite(n)) {
+      maxNsValid = n > 0;
+      if (n <= 0) {
+        errors.push("Linux unprivileged user namespaces are disabled (/proc/sys/user/max_user_namespaces <= 0); `agy --sandbox` will silently degrade.");
+      }
+    }
+  }
+  if (unshareOk === false) {
+    errors.push("`unshare -Ur true` failed for the bot user; `agy --sandbox` terminal isolation is unavailable on this host/container.");
+  }
+  if (maxNsValid === null && unshareOk === null) {
+    errors.push("Unable to verify Linux user namespaces (both /proc/sys/user/max_user_namespaces and `unshare` were unavailable); failing closed.");
+  }
+  return { ok: errors.length === 0, warnings, errors };
 }
