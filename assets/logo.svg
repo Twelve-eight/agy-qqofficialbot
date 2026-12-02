@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="agy-qqofficialbot logo">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="32" y1="34" x2="96" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer rounded badge with ~11% margin and dual-theme stroke -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bg)" stroke="#60A5FA" stroke-width="3"/>
+  <!-- Stylized QQ chat bubble -->
+  <path d="M36 42 C36 35.4 41.4 30 48 30 L80 30 C86.6 30 92 35.4 92 42 L92 68 C92 74.6 86.6 80 80 80 L58 80 L43 93 C41.5 94.3 39.2 93.2 39.2 91.2 L39.2 79.4 C37.2 77.2 36 74.3 36 71 Z" fill="#FFFFFF" fill-opacity="0.12" stroke="#FFFFFF" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Sandboxed CLI prompt chevron & MCP bridge nodes -->
+  <path d="M47 47 L58 55 L47 63" fill="none" stroke="url(#accent)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="63" y1="63" x2="80" y2="63" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round"/>
+  <!-- Status / bridge indicator dots -->
+  <circle cx="71" cy="47" r="3.5" fill="#FACC15"/>
+  <circle cx="81" cy="47" r="3.5" fill="#38BDF8"/>
+</svg>

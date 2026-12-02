@@ -1,0 +1,21 @@
+{
+  "name": "agy-qqofficialbot",
+  "displayName": "QQ Official Bot Bridge (agy)",
+  "version": "1.2.1",
+  "description": "Sandboxed MCP bridge connecting Google Antigravity (agy) to Tencent QQ Official Bot with per-channel isolation and fail-closed security. 将官方 Google Antigravity (agy) 桥接到腾讯 QQ 官方机器人的沙箱化 MCP 桥接服务。",
+  "author": {
+    "name": "Twelve-eight",
+    "url": "https://github.com/Twelve-eight"
+  },
+  "homepage": "https://github.com/Twelve-eight/agy-qqofficialbot",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Twelve-eight/agy-qqofficialbot.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Guide me through deploying agy-qqofficialbot, bootstrapping OWNER_OPENIDS and ALLOWED_GROUPS via /myid, and registering the authenticated local MCP server",
+    "Audit my ~/.gemini/antigravity-cli/settings.json against the strict mcp(qqbot/<tool>) allowlist and verify with npm run check, npm test, and npm run probe:sandbox",
+    "Help me upgrade agy-qqofficialbot from v1.0.x to v1.2.1, verify legacy workspace/history and workspace/inbox migration, and troubleshoot MCP 401 or sandbox preflight errors"
+  ]
+}

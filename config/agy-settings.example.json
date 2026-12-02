@@ -33,6 +33,12 @@
       "write_file(/home/qqbot/.gemini/antigravity-cli)",
       "read_file(/home/qqbot/.ssh)",
       "write_file(/home/qqbot/.ssh)",
+      "read_file(/home/qqbot/.bashrc)",
+      "write_file(/home/qqbot/.bashrc)",
+      "read_file(/home/qqbot/.profile)",
+      "write_file(/home/qqbot/.profile)",
+      "read_file(/home/qqbot/.config)",
+      "write_file(/home/qqbot/.config)",
       "read_file(/proc)"
     ]
   },

@@ -42,7 +42,7 @@ export function createPinnedLookup(pinnedOrRecords, family = 0) {
  */
 export function fetchPinnedOnce(
   validated,
-  { maxBytes = 10 * 1024 * 1024, timeoutMs = 15000, userAgent = "agy-qqofficialbot/1.2" } = {}
+  { maxBytes = 10 * 1024 * 1024, timeoutMs = 15000, userAgent = "agy-qqofficialbot/1.2.1" } = {}
 ) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(validated.url);
@@ -154,7 +154,7 @@ export async function fetchPublicBufferWithRedirects(
     maxBytes = 10 * 1024 * 1024,
     timeoutMs = 15000,
     maxRedirects = 3,
-    userAgent = "agy-qqofficialbot/1.2",
+    userAgent = "agy-qqofficialbot/1.2.1",
     resolveUrl = resolveAndValidatePublicUrl,
     fetchOnce = fetchPinnedOnce,
   } = {}

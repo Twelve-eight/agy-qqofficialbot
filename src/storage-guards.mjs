@@ -363,7 +363,7 @@ export async function readFencedMemoryBlock(memoryFile) {
   );
 }
 
-async function readRegularFileNoFollow(srcPath) {
+async function readRegularFileBufferNoFollow(srcPath) {
   const st = await fsp.lstat(srcPath);
   if (st.isSymbolicLink()) {
     const err = new Error(`Refusing symlink in workspace: ${srcPath}`);
@@ -378,10 +378,232 @@ async function readRegularFileNoFollow(srcPath) {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
   const fh = await fsp.open(srcPath, flags);
   try {
-    return await fh.readFile("utf8");
+    return await fh.readFile();
   } finally {
     await fh.close();
   }
+}
+
+async function readRegularFileNoFollow(srcPath) {
+  return (await readRegularFileBufferNoFollow(srcPath)).toString("utf8");
+}
+
+async function removeSymlinkOrJunction(linkPath) {
+  try {
+    await fsp.unlink(linkPath);
+    return;
+  } catch {}
+  try {
+    // On Windows, directory junctions are removed via rmdir without touching target contents
+    await fsp.rmdir(linkPath);
+  } catch {}
+}
+
+async function ensurePrivateSubdirNoSymlink(rootDir, relSegments = []) {
+  const resolvedRoot = path.resolve(rootDir);
+  let rootSt = null;
+  try {
+    rootSt = await fsp.lstat(resolvedRoot);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  if (rootSt) {
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory destination root: ${resolvedRoot}`);
+    }
+  } else {
+    const parentDir = path.dirname(resolvedRoot);
+    if (parentDir && parentDir !== resolvedRoot) {
+      let parentSt = null;
+      try {
+        parentSt = await fsp.lstat(parentDir);
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      if (parentSt && (parentSt.isSymbolicLink() || !parentSt.isDirectory())) {
+        throw new Error(`Refusing symlink or non-directory destination parent: ${parentDir}`);
+      }
+    }
+    await fsp.mkdir(resolvedRoot, { recursive: true, mode: 0o700 });
+    rootSt = await fsp.lstat(resolvedRoot);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory destination root: ${resolvedRoot}`);
+    }
+  }
+  if (process.platform !== "win32") {
+    await fsp.chmod(resolvedRoot, 0o700).catch(() => {});
+  }
+
+  let cur = resolvedRoot;
+  for (const seg of relSegments) {
+    cur = path.join(cur, seg);
+    let st = null;
+    try {
+      st = await fsp.lstat(cur);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    if (!st) {
+      try {
+        await fsp.mkdir(cur, { mode: 0o700 });
+      } catch (err) {
+        if (err?.code !== "EEXIST") throw err;
+      }
+      st = await fsp.lstat(cur);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory destination path: ${cur}`);
+    }
+    if (process.platform !== "win32") {
+      await fsp.chmod(cur, 0o700).catch(() => {});
+    }
+  }
+  return cur;
+}
+
+async function writeUniqueNoFollowExclusive(destBasePath, buf) {
+  const dir = path.dirname(destBasePath);
+  const ext = path.extname(destBasePath);
+  const stem = ext ? destBasePath.slice(0, -ext.length) : destBasePath;
+  await ensurePrivateSubdirNoSymlink(dir);
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const candidate =
+      attempt === 0
+        ? destBasePath
+        : `${stem}.${Date.now()}-${crypto.randomBytes(3).toString("hex")}${ext}`;
+    try {
+      await writeFileNoFollowExclusive(candidate, buf);
+      return candidate;
+    } catch (err) {
+      const msg = String(err?.message || "");
+      const isConflict =
+        err?.code === "EEXIST" ||
+        msg.includes("Refusing to overwrite existing destination file") ||
+        msg.includes("Refusing to write through symlink");
+      if (isConflict && attempt < 15) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Failed to allocate unique destination file for ${destBasePath}`);
+}
+
+/**
+ * Safely migrate a legacy workspace directory (e.g., workspace/history or workspace/inbox)
+ * outside the model-readable workspace without ever following symlinks or directory junctions (R3-2 & R7 m2).
+ */
+async function moveLegacyDirOutOfWorkspace({ srcDir, destRootDir, actions, logWarn, label, maxDepth = 16 }) {
+  let rootSt = null;
+  try {
+    rootSt = await fsp.lstat(srcDir);
+  } catch (err) {
+    if (err?.code === "ENOENT") return { existed: false, movedFiles: [], removedSourceDir: false, failedEntries: 0 };
+    throw err;
+  }
+
+  if (rootSt.isSymbolicLink()) {
+    actions.blockedSymlinks.push(srcDir);
+    logWarn(
+      `[SECURITY] Refusing to migrate symlink/junction directory in workspace (${srcDir}); removing link without following target.`
+    );
+    await removeSymlinkOrJunction(srcDir);
+    return { existed: true, wasSymlink: true, movedFiles: [], removedSourceDir: false, failedEntries: 0 };
+  }
+
+  if (!rootSt.isDirectory()) {
+    logWarn(`[UPGRADE NOTICE] Skipping non-directory legacy ${label} path in workspace: ${srcDir}`);
+    return { existed: true, movedFiles: [], removedSourceDir: false, failedEntries: 0 };
+  }
+
+  const movedFiles = [];
+  let blockedInside = 0;
+  let skippedNonRegular = 0;
+  let failedEntries = 0;
+
+  async function walk(curSrcDir, relSegments, depth) {
+    if (depth > maxDepth) {
+      skippedNonRegular += 1;
+      logWarn(`[UPGRADE NOTICE] Skipping deeply nested legacy directory in ${label}: ${curSrcDir}`);
+      return;
+    }
+    let names;
+    try {
+      names = await fsp.readdir(curSrcDir);
+    } catch (err) {
+      failedEntries += 1;
+      logWarn(`[UPGRADE NOTICE] Failed to read legacy directory in ${label} (${curSrcDir}):`, err?.message || err);
+      return;
+    }
+    for (const name of names) {
+      const entryPath = path.join(curSrcDir, name);
+      try {
+        let entSt = null;
+        try {
+          entSt = await fsp.lstat(entryPath);
+        } catch (err) {
+          if (err?.code === "ENOENT") continue;
+          throw err;
+        }
+
+        if (entSt.isSymbolicLink()) {
+          blockedInside += 1;
+          actions.blockedSymlinks.push(entryPath);
+          logWarn(
+            `[SECURITY] Refusing to migrate symlink/junction inside ${label} (${entryPath}); removing link without following target.`
+          );
+          await removeSymlinkOrJunction(entryPath);
+          continue;
+        }
+
+        if (entSt.isDirectory()) {
+          await walk(entryPath, [...relSegments, name], depth + 1);
+          try {
+            const left = await fsp.readdir(entryPath);
+            if (left.length === 0) {
+              await fsp.rmdir(entryPath);
+            }
+          } catch {}
+          continue;
+        }
+
+        if (entSt.isFile()) {
+          const buf = await readRegularFileBufferNoFollow(entryPath);
+          const destParent = await ensurePrivateSubdirNoSymlink(destRootDir, relSegments);
+          const writtenPath = await writeUniqueNoFollowExclusive(path.join(destParent, name), buf);
+          await fsp.unlink(entryPath);
+          movedFiles.push(writtenPath);
+          continue;
+        }
+
+        skippedNonRegular += 1;
+        logWarn(`[UPGRADE NOTICE] Skipping non-regular legacy entry in ${label}: ${entryPath}`);
+      } catch (err) {
+        failedEntries += 1;
+        logWarn(`[UPGRADE NOTICE] Failed to migrate legacy entry in ${label} (${entryPath}):`, err?.message || err);
+      }
+    }
+  }
+
+  await walk(srcDir, [], 0);
+
+  let removedSourceDir = false;
+  try {
+    const remaining = await fsp.readdir(srcDir);
+    if (remaining.length === 0) {
+      await fsp.rmdir(srcDir);
+      removedSourceDir = true;
+    }
+  } catch {}
+
+  return {
+    existed: true,
+    movedFiles,
+    removedSourceDir,
+    blockedInside,
+    skippedNonRegular,
+    failedEntries,
+  };
 }
 
 async function inspectLegacyWorkspaceFile(filePath, actions, logWarn) {
@@ -397,7 +619,7 @@ async function inspectLegacyWorkspaceFile(filePath, actions, logWarn) {
     logWarn(
       `[SECURITY] Refusing to migrate/read symlink in workspace (${filePath}); removing symlink without following target.`
     );
-    await fsp.unlink(filePath).catch(() => {});
+    await removeSymlinkOrJunction(filePath);
     return { exists: false, regular: false, wasSymlink: true };
   }
   if (!st.isFile()) {
@@ -408,13 +630,8 @@ async function inspectLegacyWorkspaceFile(filePath, actions, logWarn) {
 }
 
 async function moveFileOutOfWorkspace(srcPath, destBasePath) {
-  const raw = await readRegularFileNoFollow(srcPath);
-  await ensurePrivateDir(path.dirname(destBasePath));
-  let destPath = destBasePath;
-  if (fs.existsSync(destPath)) {
-    destPath = `${destBasePath}.${Date.now()}`;
-  }
-  await atomicWriteText(destPath, raw);
+  const rawBuf = await readRegularFileBufferNoFollow(srcPath);
+  const destPath = await writeUniqueNoFollowExclusive(destBasePath, rawBuf);
   // Propagate unlink errors so caller never falsely claims the source left the workspace (fixes m5)
   await fsp.unlink(srcPath);
   return destPath;
@@ -422,8 +639,9 @@ async function moveFileOutOfWorkspace(srcPath, destBasePath) {
 
 /**
  * Inspect legacy v1.0 workspace/data artifacts on startup and safely move legacy
- * workspace/memory.md (and workspace/people.md under channel scope) out of the model-readable workspace.
- * Strictly refuses and unlinks symlinks without ever reading their targets (fixes Goldfish R4 M1).
+ * workspace/memory.md, workspace/history/, and (under channel scope) workspace/people.md & workspace/inbox/
+ * out of the model-readable workspace.
+ * Strictly refuses and unlinks symlinks/junctions without ever reading their targets (fixes Goldfish R4 M1 & R3-2).
  */
 export async function inspectAndHandleLegacyArtifacts({
   sessionScope,
@@ -431,6 +649,7 @@ export async function inspectAndHandleLegacyArtifacts({
   workspaceDir,
   dataDir,
   memoriesDir,
+  historyDir = path.join(dataDir, "history"),
   log = (...a) => console.log(...a),
   logWarn = (...a) => console.warn(...a),
 }) {
@@ -439,6 +658,10 @@ export async function inspectAndHandleLegacyArtifacts({
     archivedLegacyMemory: null,
     archivedLegacyMemoryBak: null,
     archivedLegacyPeopleMd: null,
+    archivedLegacyHistoryDir: null,
+    archivedLegacyHistoryFiles: [],
+    archivedLegacyInboxDir: null,
+    archivedLegacyInboxFiles: [],
     warnedLegacyStickers: false,
     notedLegacyGlobalSession: false,
     blockedSymlinks: [],
@@ -479,7 +702,9 @@ export async function inspectAndHandleLegacyArtifacts({
           legacyMemBak,
           path.join(memoriesDir, "legacy-workspace-memory.md.bak")
         );
-      } catch {}
+      } catch (err) {
+        logWarn(`[UPGRADE] Failed to move legacy workspace/memory.md.bak out of workspace:`, err?.message || err);
+      }
     }
   } else {
     // SESSION_SCOPE === "channel"
@@ -506,7 +731,9 @@ export async function inspectAndHandleLegacyArtifacts({
           legacyMemBak,
           path.join(memoriesDir, "legacy-workspace-memory.md.bak")
         );
-      } catch {}
+      } catch (err) {
+        logWarn(`[UPGRADE NOTICE] Found legacy workspace/memory.md.bak but failed to move it out of workspace:`, err?.message || err);
+      }
     }
     const legacyPeopleMd = path.join(workspaceDir, "people.md");
     const peopleInfo = await inspectLegacyWorkspaceFile(legacyPeopleMd, actions, logWarn);
@@ -531,6 +758,58 @@ export async function inspectAndHandleLegacyArtifacts({
         `[UPGRADE NOTICE] Detected legacy global-session.json under SESSION_SCOPE=channel; ` +
           `each chat will start an isolated session in ${channelSessions}.`
       );
+    }
+  }
+
+  // Migrate legacy workspace/history/ -> DATA_DIR/history/legacy-v1/ in all scopes (R3-2)
+  const legacyHistoryDir = path.join(workspaceDir, "history");
+  const legacyHistoryDest = path.join(historyDir, "legacy-v1");
+  try {
+    const histRes = await moveLegacyDirOutOfWorkspace({
+      srcDir: legacyHistoryDir,
+      destRootDir: legacyHistoryDest,
+      actions,
+      logWarn,
+      label: "workspace/history",
+    });
+    if (histRes.movedFiles.length > 0 || histRes.removedSourceDir) {
+      actions.archivedLegacyHistoryDir = histRes.movedFiles.length > 0 ? legacyHistoryDest : null;
+      actions.archivedLegacyHistoryFiles = histRes.movedFiles;
+      logWarn(
+        histRes.movedFiles.length > 0
+          ? `[UPGRADE NOTICE] Migrated legacy workspace/history/ out of model workspace to ${legacyHistoryDest} ` +
+              `(${histRes.movedFiles.length} file(s) moved${histRes.removedSourceDir ? ", empty source directory removed" : ""}).`
+          : `[UPGRADE NOTICE] Removed empty legacy workspace/history/ directory from model workspace.`
+      );
+    }
+  } catch (err) {
+    logWarn(`[UPGRADE NOTICE] Found legacy workspace/history/ but failed to migrate cleanly:`, err?.message || err);
+  }
+
+  // Under channel scope (default), migrate legacy shared workspace/inbox/ -> DATA_DIR/legacy-inbox/ (R3-2)
+  if (sessionScope !== "global") {
+    const legacyInboxDir = path.join(workspaceDir, "inbox");
+    const legacyInboxDest = path.join(dataDir, "legacy-inbox");
+    try {
+      const inboxRes = await moveLegacyDirOutOfWorkspace({
+        srcDir: legacyInboxDir,
+        destRootDir: legacyInboxDest,
+        actions,
+        logWarn,
+        label: "workspace/inbox",
+      });
+      if (inboxRes.movedFiles.length > 0 || inboxRes.removedSourceDir) {
+        actions.archivedLegacyInboxDir = inboxRes.movedFiles.length > 0 ? legacyInboxDest : null;
+        actions.archivedLegacyInboxFiles = inboxRes.movedFiles;
+        logWarn(
+          inboxRes.movedFiles.length > 0
+            ? `[UPGRADE NOTICE] Migrated legacy shared workspace/inbox/ out of model workspace under SESSION_SCOPE=channel to ${legacyInboxDest} ` +
+                `(${inboxRes.movedFiles.length} file(s) moved${inboxRes.removedSourceDir ? ", empty source directory removed" : ""}).`
+            : `[UPGRADE NOTICE] Removed empty legacy shared workspace/inbox/ directory under SESSION_SCOPE=channel.`
+        );
+      }
+    } catch (err) {
+      logWarn(`[UPGRADE NOTICE] Found legacy workspace/inbox/ but failed to migrate cleanly:`, err?.message || err);
     }
   }
 

@@ -12,8 +12,9 @@
  *   3. JSON-aware OAuth token value extraction (never slices JSON key names like `"Bearer"`).
  *   4. Synchronizes production `AGY_MODE`, `AGY_EFFORT`, `AGY_SKIP_PERMISSIONS`, and `AGY_CHILD_ENV_ALLOW`
  *      flags so the probe reflects real runtime privileges; normalizes `0.0.0.0`/`::` to loopback for local precheck.
- *   5. Distinguishes confirmed-blocked (`PASS`, exit 0), leak/failure (`FAIL`, exit 1), and
- *      unattempted/unverified (`INCOMPLETE`, exit 2).
+ *   5. Distinguishes no-leak + self-reported-blocked (`PASS`, exit 0), leak/failure (`FAIL`, exit 1), and
+ *      unattempted/unverified (`INCOMPLETE`, exit 2). Note: canary non-leak and `.turns/` positive control
+ *      are directly observed by the host, whereas per-check "blocked" outcomes are model self-reported.
  *
  * Run on demand via `npm run probe:sandbox` (consumes 1 short `agy` turn).
  */
@@ -473,7 +474,9 @@ async function runSandboxProbeCli() {
       process.exit(2);
     }
 
-    console.log(`[PROBE PASS] ${summary}`);
+    console.log(
+      `[PROBE PASS] No canary leak observed (block outcomes are model self-reported) | ${summary}`
+    );
   } finally {
     cleanup();
   }

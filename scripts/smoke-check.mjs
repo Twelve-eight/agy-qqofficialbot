@@ -2,9 +2,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildMcpToolsSchema } from "../src/mcp-tools.mjs";
 import {
   auditAgySettingsObject,
   isPathInsideDir,
+  REGISTERED_QQBOT_MCP_TOOLS,
 } from "../src/security.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -37,8 +39,8 @@ for (const rel of [
   check(`node --check ${rel}`, syn.status === 0, (syn.stderr || "").trim());
 }
 
-// 2. JSON validity & settings.json absolute-path deny audit
-for (const rel of ["package.json", "config/agy-settings.example.json"]) {
+// 2. JSON validity, settings.json audit, MCP tool list sync & plugin.json validation
+for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.json"]) {
   try {
     JSON.parse(fs.readFileSync(path.join(ROOT, rel), "utf8"));
     check(`JSON parse ${rel}`, true);
@@ -56,12 +58,84 @@ for (const rel of ["package.json", "config/agy-settings.example.json"]) {
     oauthTokenPath: "/home/qqbot/.gemini/antigravity-cli/antigravity-oauth-token",
     agyCliHome: "/home/qqbot/.gemini/antigravity-cli",
     credentialsDir: "/run/credentials",
+    homeDir: "/home/qqbot",
     platform: "linux",
   });
   check(
-    "config/agy-settings.example.json absolute-path deny rules",
+    "config/agy-settings.example.json strict allowlist & sensitive-path deny rules",
     audit.errors.length === 0 && audit.warnings.length === 0,
     [...audit.errors, ...audit.warnings].join("; ")
+  );
+
+  const schemaToolNames = buildMcpToolsSchema({
+    inboxDir: "/tmp/inbox",
+    stickersDir: "/tmp/stickers",
+    generatedDir: "/tmp/generated",
+    memoryMaxChars: 30000,
+    imageApiModel: "gpt-image-1",
+    allowedImageSizes: new Set(["1024x1024"]),
+    sessionScope: "channel",
+  })
+    .map((t) => t.name)
+    .sort();
+  const canonicalToolNames = [...REGISTERED_QQBOT_MCP_TOOLS].sort();
+  check(
+    "REGISTERED_QQBOT_MCP_TOOLS matches buildMcpToolsSchema",
+    JSON.stringify(schemaToolNames) === JSON.stringify(canonicalToolNames),
+    `${canonicalToolNames.length} tools`
+  );
+}
+{
+  const ALLOWED_PLUGIN_FIELDS = new Set([
+    "name",
+    "displayName",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "logo",
+    "suggestedPrompts",
+    "disabled",
+  ]);
+  const pkgMeta = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const pluginMeta = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
+  const unknownKeys = Object.keys(pluginMeta).filter((k) => !ALLOWED_PLUGIN_FIELDS.has(k));
+  const logoRel = typeof pluginMeta.logo === "string" ? pluginMeta.logo.trim() : "";
+  const logoRelOk =
+    Boolean(logoRel) &&
+    !path.isAbsolute(logoRel) &&
+    !/^[a-zA-Z]+:\/\//.test(logoRel) &&
+    /\.(?:svg|png|jpe?g|webp)$/i.test(logoRel) &&
+    fs.existsSync(path.join(ROOT, logoRel));
+  const promptsOk =
+    Array.isArray(pluginMeta.suggestedPrompts) &&
+    pluginMeta.suggestedPrompts.length >= 1 &&
+    pluginMeta.suggestedPrompts.length <= 3 &&
+    pluginMeta.suggestedPrompts.every((p) => typeof p === "string" && p.trim().length > 0);
+  const versionOk = pluginMeta.version === pkgMeta.version;
+  const nameOk = pluginMeta.name === pkgMeta.name && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(pluginMeta.name || "");
+  const noAgentsDir = !fs.existsSync(path.join(ROOT, "agents"));
+  const skillPath = path.join(ROOT, "skills", "agy-qqofficialbot-setup", "SKILL.md");
+  const skillText = fs.existsSync(skillPath) ? fs.readFileSync(skillPath, "utf8") : "";
+  const skillFrontmatterOk = /^---\r?\n[\s\S]*?\bname:\s*\S+[\s\S]*?\bdescription:\s*\S+[\s\S]*?\r?\n---/.test(
+    skillText
+  );
+
+  check(
+    "plugin.json schema, logo, version sync & 1x-quota hygiene",
+    unknownKeys.length === 0 && logoRelOk && promptsOk && versionOk && nameOk && noAgentsDir && skillFrontmatterOk,
+    [
+      unknownKeys.length ? `unknownKeys=${unknownKeys.join(",")}` : "",
+      !logoRelOk ? `invalid/missing logo=${logoRel}` : "",
+      !promptsOk ? "invalid suggestedPrompts" : "",
+      !versionOk ? `version mismatch (${pluginMeta.version} !== ${pkgMeta.version})` : "",
+      !nameOk ? `invalid name=${pluginMeta.name}` : "",
+      !noAgentsDir ? "forbidden agents/ directory present" : "",
+      !skillFrontmatterOk ? "missing/invalid setup SKILL.md frontmatter" : "",
+    ]
+      .filter(Boolean)
+      .join("; ") || `v${pluginMeta.version}, logo=${logoRel}`
   );
 }
 
@@ -71,6 +145,9 @@ for (const rel of [
   "README.md",
   "README.en.md",
   "CHANGELOG.md",
+  "plugin.json",
+  "assets/logo.svg",
+  "skills/agy-qqofficialbot-setup/SKILL.md",
   ".gitignore",
   ".env.example",
   "src/bot.mjs",

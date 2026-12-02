@@ -1,7 +1,7 @@
 {
   "name": "agy-qqofficialbot",
-  "version": "1.2.0",
-  "description": "Official Google Antigravity CLI (agy) to Tencent QQ Official Bot MCP bridge with per-channel isolation, fail-closed access control, file-backed prompts, authenticated MCP tools, sticker vault, and SSRF-safe web_fetch.",
+  "version": "1.2.1",
+  "description": "Sandboxed MCP bridge connecting Google Antigravity CLI (agy) to Tencent QQ Official Bot (@tencent-connect/qqbot-nodejs) with per-channel isolation, fail-closed access control, strict settings.json allowlist preflight, file-backed prompts, authenticated MCP tools, and SSRF-safe web_fetch.",
   "type": "module",
   "main": "src/bot.mjs",
   "bin": {
@@ -15,11 +15,14 @@
   },
   "keywords": [
     "antigravity",
+    "google-antigravity",
     "agy",
+    "qq-bot",
     "qqbot",
     "qq-official-bot",
     "tencent-qq",
     "mcp",
+    "mcp-server",
     "ai-agent",
     "sandbox"
   ],

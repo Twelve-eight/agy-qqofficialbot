@@ -43,6 +43,7 @@ import {
   sanitizePromptText,
   sanitizeUrlForLog,
   trimBackgroundItemsByBytes,
+  truncateTextByUtf8Bytes,
 } from "./security.mjs";
 import {
   atomicWriteJson,
@@ -134,6 +135,7 @@ function parseOptionalBoolFlag(raw, fallback) {
 export function runSandboxPreflightChecks({
   checkUserns = true,
   checkSettings = true,
+  allowExtraRules = false,
   platform = process.platform,
   dataDir = "",
   envFilePath = "",
@@ -199,6 +201,7 @@ export function runSandboxPreflightChecks({
         agyCliHome,
         homeDir,
         platform,
+        allowExtraRules,
       });
       warnings.push(...audit.warnings);
       errors.push(...audit.errors);
@@ -334,10 +337,16 @@ export async function createBotApp(options = {}) {
     );
   }
 
-  // Granular sandbox preflight switches (fixes N3)
+  // Granular sandbox preflight switches (fixes N3 & R3-1)
   const SANDBOX_PREFLIGHT = parseOptionalBoolFlag(runtimeEnv.SANDBOX_PREFLIGHT, true);
   const SANDBOX_PREFLIGHT_USERNS = parseOptionalBoolFlag(runtimeEnv.SANDBOX_PREFLIGHT_USERNS, SANDBOX_PREFLIGHT);
   const SANDBOX_PREFLIGHT_SETTINGS = parseOptionalBoolFlag(runtimeEnv.SANDBOX_PREFLIGHT_SETTINGS, SANDBOX_PREFLIGHT);
+  const AGY_SETTINGS_ALLOW_EXTRA = (runtimeEnv.AGY_SETTINGS_ALLOW_EXTRA || "0").trim() === "1";
+  if (AGY_SETTINGS_ALLOW_EXTRA) {
+    logger.warn(
+      "[SECURITY WARNING] AGY_SETTINGS_ALLOW_EXTRA=1 is enabled: non-allowlisted permissions.allow entries in agy settings.json will warn instead of failing preflight (unsandboxed/wildcard/protected-path rules remain blocked)."
+    );
+  }
 
   // Trigger, backlog, byte-limit, rate-limit & context rotation knobs
   const DEBOUNCE_MS = parsePositiveInt(runtimeEnv.DEBOUNCE_MS, 2500, 100, 60000);
@@ -354,6 +363,14 @@ export async function createBotApp(options = {}) {
   const MAX_PROMPT_BYTES = parsePositiveInt(runtimeEnv.MAX_PROMPT_BYTES, 65536, 8192, 524288);
   const MAX_MESSAGE_CHARS = parsePositiveInt(runtimeEnv.MAX_MESSAGE_CHARS, 4000, 200, 16000);
   const MAX_GLOBAL_PENDING = parsePositiveInt(runtimeEnv.MAX_GLOBAL_PENDING, 5000, 100, 50000);
+  const MAX_DIRECT_REQUEUE_ATTEMPTS =
+    options.maxDirectRequeueAttempts !== undefined
+      ? parsePositiveInt(options.maxDirectRequeueAttempts, 3, 1, 20)
+      : 3;
+  const MAX_DIRECT_REQUEUE_PER_CHAT =
+    options.maxDirectRequeuePerChat !== undefined
+      ? parsePositiveInt(options.maxDirectRequeuePerChat, 20, 1, 200)
+      : 20;
   const MAX_HISTORY_FILE_BYTES = parsePositiveInt(
     runtimeEnv.MAX_HISTORY_FILE_BYTES,
     5 * 1024 * 1024,
@@ -404,9 +421,9 @@ export async function createBotApp(options = {}) {
   const PKG_VERSION = (() => {
     try {
       const pkgPath = new URL("../package.json", import.meta.url);
-      return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.2.0";
+      return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.2.1";
     } catch {
-      return "1.2.0";
+      return "1.2.1";
     }
   })();
 
@@ -445,13 +462,14 @@ export async function createBotApp(options = {}) {
     await safeWsDir(path.join(WORKSPACE_DIR, "channels"));
   }
 
-  // Inspect legacy v1.0 artifacts and safely move any workspace/memory.md out of model workspace (fixes N4)
+  // Inspect legacy v1.0 artifacts and safely move workspace/memory.md, history/, inbox/ out of model workspace (fixes N4 & R3-2)
   const legacyActions = await inspectAndHandleLegacyArtifacts({
     sessionScope: SESSION_SCOPE,
     stickersScope: STICKERS_SCOPE,
     workspaceDir: WORKSPACE_DIR,
     dataDir: DATA_DIR,
     memoriesDir: MEMORIES_DIR,
+    historyDir: HISTORY_DIR,
     log: logger.log,
     logWarn: logger.warn,
   });
@@ -481,17 +499,19 @@ export async function createBotApp(options = {}) {
     );
   }
 
-  // Startup Sandbox Preflight Verification (fail-closed; fixes S2, M10 & N3)
+  // Startup Sandbox Preflight Verification (fail-closed; fixes S2, M10, N3 & R3-1)
   function runSandboxPreflight() {
     const res = runSandboxPreflightChecks({
       checkUserns: SANDBOX_PREFLIGHT_USERNS,
       checkSettings: SANDBOX_PREFLIGHT_SETTINGS,
+      allowExtraRules: AGY_SETTINGS_ALLOW_EXTRA,
       platform: options.platform || process.platform,
       dataDir: DATA_DIR,
       envFilePath: ENV_FILE_PATH,
       agyCliHome: AGY_CLI_HOME,
       agySettingsFile: AGY_SETTINGS_FILE,
       agyOauthTokenFile: AGY_OAUTH_TOKEN_FILE,
+      homeDir: options.homeDir || os.homedir(),
       spawnSyncFn: options.spawnSyncFn || spawnSync,
       logWarn: logger.warn,
     });
@@ -2183,138 +2203,273 @@ export async function createBotApp(options = {}) {
       return;
     }
 
+    let turnId = "";
     runnerBusy = true;
-    clearIdleRotateTimer();
-    if (flushTimer) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-
-    const pulled = [];
-    const remaining = [];
-    for (const item of pendingQueue) {
-      if (activeChatKeys.has(item.chatKey)) pulled.push(item);
-      else remaining.push(item);
-    }
-    pendingQueue.length = 0;
-    pendingQueue.push(...remaining);
-    firstDirectQueuedAt = 0;
-
-    const channelOrder = [];
-    const byChannel = new Map();
-    for (const item of pulled) {
-      if (!byChannel.has(item.chatKey)) {
-        channelOrder.push(item.chatKey);
-        byChannel.set(item.chatKey, []);
+    try {
+      clearIdleRotateTimer();
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
       }
-      byChannel.get(item.chatKey).push(item);
-    }
 
-    const trimmedByChannel = new Map();
-    const batch = [];
-    for (const ck of channelOrder) {
-      const items = byChannel.get(ck);
-      const idles = items.filter((x) => !x.directWake);
-      const rawDirects = items.filter((x) => x.directWake);
-      const idleCap = isDigestOnly
-        ? PRUNE_IDLE_CHAT
-          ? IDLE_DIGEST_COUNT
-          : 0
-        : MAX_IDLE_CONTEXT_PER_CHAT;
-      const countCapped = idleCap > 0 ? idles.slice(-idleCap) : idles;
-      const droppedByCount = idles.length - countCapped.length;
+      const pulled = [];
+      const remaining = [];
+      for (const item of pendingQueue) {
+        if (activeChatKeys.has(item.chatKey)) pulled.push(item);
+        else remaining.push(item);
+      }
+      pendingQueue.length = 0;
+      pendingQueue.push(...remaining);
+      firstDirectQueuedAt = 0;
 
-      // Unified per-channel byte budget inside MAX_PROMPT_BYTES (fixes N11 & Goldfish m4)
-      const channelTotalBudget = Math.max(
-        2048,
-        Math.floor((MAX_PROMPT_BYTES - 1536) / Math.max(1, channelOrder.length))
-      );
-      const formatDirectForBudget = (it) => {
-        const priorsTxt = (it.attachedPrior || [])
-          .map((p) => `${p.rawText || ""} ${(p.files || []).map((f) => f.path).join(" ")}`)
-          .join(" ");
-        return `${it.personName}: ${it.rawText || ""} ${it.quoted?.text || ""} ${priorsTxt} ${(it.files || []).map((f) => f.path).join(" ")}`;
-      };
-      let directs = rawDirects;
-      let droppedDirectCount = 0;
-      let usedDirectBytes = 0;
-      if (rawDirects.length > 0) {
-        const directCap = Math.max(2048, Math.floor(channelTotalBudget * 0.65));
-        if (rawDirects.length > 1) {
-          const trimmedDirects = trimBackgroundItemsByBytes(rawDirects, formatDirectForBudget, directCap);
-          if (trimmedDirects.kept.length > 0) {
-            directs = trimmedDirects.kept;
-            droppedDirectCount = trimmedDirects.droppedCount;
-            usedDirectBytes = trimmedDirects.totalBytes;
-          } else {
-            directs = rawDirects.slice(-1);
-            droppedDirectCount = rawDirects.length - 1;
-            usedDirectBytes = Buffer.byteLength(formatDirectForBudget(directs[0]), "utf8");
+      const channelOrder = [];
+      const byChannel = new Map();
+      for (const item of pulled) {
+        if (!byChannel.has(item.chatKey)) {
+          channelOrder.push(item.chatKey);
+          byChannel.set(item.chatKey, []);
+        }
+        byChannel.get(item.chatKey).push(item);
+      }
+
+      const trimmedByChannel = new Map();
+      const batch = [];
+      const allDiscardedDirects = [];
+      for (const ck of channelOrder) {
+        const items = byChannel.get(ck);
+        const idles = items.filter((x) => !x.directWake);
+        const rawDirects = items.filter((x) => x.directWake);
+        const idleCap = isDigestOnly
+          ? PRUNE_IDLE_CHAT
+            ? IDLE_DIGEST_COUNT
+            : 0
+          : MAX_IDLE_CONTEXT_PER_CHAT;
+        const countCapped = idleCap > 0 ? idles.slice(-idleCap) : idles;
+        const droppedByCount = idles.length - countCapped.length;
+
+        // Unified per-channel byte budget inside MAX_PROMPT_BYTES (fixes N11, Goldfish m4 & R3-5)
+        const channelTotalBudget = Math.max(
+          2048,
+          Math.floor((MAX_PROMPT_BYTES - 1536) / Math.max(1, channelOrder.length))
+        );
+        const formatDirectForBudget = (it) => {
+          const priorsTxt = (it.attachedPrior || [])
+            .map((p) => `${p.rawText || ""} ${(p.files || []).map((f) => f.path).join(" ")}`)
+            .join(" ");
+          return `${it.personName}: ${it.rawText || ""} ${it.quoted?.text || ""} ${priorsTxt} ${(it.files || []).map((f) => f.path).join(" ")}`;
+        };
+        const truncateDirectItemToBudget = (it, capBytes) => {
+          if (Buffer.byteLength(formatDirectForBudget(it), "utf8") <= capBytes) return it;
+          const copy = {
+            ...it,
+            quoted: it.quoted ? { ...it.quoted } : it.quoted,
+            attachedPrior: Array.isArray(it.attachedPrior) ? it.attachedPrior.map((p) => ({ ...p })) : it.attachedPrior,
+          };
+          const fixedBytes = Buffer.byteLength(
+            `${copy.personName || ""}:  ${(copy.files || []).map((f) => f.path).join(" ")} ` +
+              (copy.attachedPrior || [])
+                .map((p) => (p.files || []).map((f) => f.path).join(" "))
+                .join(" "),
+            "utf8"
+          );
+          const textBudget = Math.max(128, capBytes - fixedBytes - 16);
+          let remainingBudget = textBudget;
+
+          if (Array.isArray(copy.attachedPrior) && copy.attachedPrior.length > 0) {
+            const priorBudget = Math.max(64, Math.floor(textBudget * 0.3));
+            const perPrior = Math.max(32, Math.floor(priorBudget / copy.attachedPrior.length));
+            let priorUsed = 0;
+            const trimmedPriors = [];
+            for (let i = copy.attachedPrior.length - 1; i >= 0; i--) {
+              const p = { ...copy.attachedPrior[i] };
+              p.rawText = truncateTextByUtf8Bytes(p.rawText || "", perPrior);
+              const b = Buffer.byteLength(p.rawText, "utf8") + 1;
+              if (priorUsed + b > priorBudget && trimmedPriors.length > 0) break;
+              priorUsed += b;
+              trimmedPriors.push(p);
+            }
+            copy.attachedPrior = trimmedPriors.reverse();
+            remainingBudget = Math.max(64, remainingBudget - priorUsed);
           }
-        } else {
-          usedDirectBytes = Buffer.byteLength(formatDirectForBudget(rawDirects[0]), "utf8");
+
+          if (copy.quoted?.text) {
+            const quotedBudget = Math.max(64, Math.floor(remainingBudget * 0.35));
+            copy.quoted.text = truncateTextByUtf8Bytes(copy.quoted.text, quotedBudget);
+            remainingBudget = Math.max(64, remainingBudget - Buffer.byteLength(copy.quoted.text, "utf8"));
+          }
+
+          copy.rawText = truncateTextByUtf8Bytes(copy.rawText || "", remainingBudget);
+          return copy;
+        };
+
+        let directs = rawDirects;
+        let overflowDirects = [];
+        let deferredDirectCount = 0;
+        let discardedDirectCount = 0;
+        let usedDirectBytes = 0;
+        if (rawDirects.length > 0) {
+          const directCap = Math.max(2048, Math.floor(channelTotalBudget * 0.65));
+          if (rawDirects.length > 1) {
+            const trimmedDirects = trimBackgroundItemsByBytes(rawDirects, formatDirectForBudget, directCap);
+            if (trimmedDirects.kept.length > 0) {
+              directs = trimmedDirects.kept;
+              overflowDirects = rawDirects.slice(0, rawDirects.length - directs.length);
+              usedDirectBytes = trimmedDirects.totalBytes;
+            } else {
+              directs = [truncateDirectItemToBudget(rawDirects[rawDirects.length - 1], directCap)];
+              overflowDirects = rawDirects.slice(0, rawDirects.length - 1);
+              usedDirectBytes = Math.min(directCap, Buffer.byteLength(formatDirectForBudget(directs[0]), "utf8"));
+            }
+          } else {
+            directs = [truncateDirectItemToBudget(rawDirects[0], directCap)];
+            usedDirectBytes = Math.min(directCap, Buffer.byteLength(formatDirectForBudget(directs[0]), "utf8"));
+          }
+        }
+
+        if (overflowDirects.length > 0) {
+          const eligible = [];
+          const discardedHere = [];
+          for (const ov of overflowDirects) {
+            const nextCount = Number(ov.requeueCount || 0) + 1;
+            const nextItem = { ...ov, requeueCount: nextCount };
+            if (nextCount > MAX_DIRECT_REQUEUE_ATTEMPTS) {
+              discardedHere.push(nextItem);
+            } else {
+              eligible.push(nextItem);
+            }
+          }
+          const existingDirectForChat = pendingQueue.filter((x) => x.chatKey === ck && x.directWake).length;
+          const chatSlots = Math.max(0, MAX_DIRECT_REQUEUE_PER_CHAT - existingDirectForChat);
+          let toRequeue = eligible;
+          if (toRequeue.length > chatSlots) {
+            discardedHere.push(...toRequeue.slice(0, toRequeue.length - chatSlots));
+            toRequeue = chatSlots > 0 ? toRequeue.slice(-chatSlots) : [];
+          }
+          while (pendingQueue.length + toRequeue.length > MAX_GLOBAL_PENDING) {
+            const oldestIdleIdx = pendingQueue.findIndex((x) => !x.directWake);
+            if (oldestIdleIdx >= 0) pendingQueue.splice(oldestIdleIdx, 1);
+            else break;
+          }
+          const globalSlots = Math.max(0, MAX_GLOBAL_PENDING - pendingQueue.length);
+          if (toRequeue.length > globalSlots) {
+            discardedHere.push(...toRequeue.slice(0, toRequeue.length - globalSlots));
+            toRequeue = globalSlots > 0 ? toRequeue.slice(-globalSlots) : [];
+          }
+          if (toRequeue.length > 0) {
+            pendingQueue.push(...toRequeue);
+            deferredDirectCount = toRequeue.length;
+            logger.log(`[DEFER_AT] chat=${ck} deferred=${toRequeue.length} queued=${pendingQueue.length}`);
+          }
+          if (discardedHere.length > 0) {
+            discardedDirectCount = discardedHere.length;
+            allDiscardedDirects.push(...discardedHere);
+          }
+        }
+
+        const bgBudget = Math.max(0, channelTotalBudget - usedDirectBytes);
+        const formatIdleForBudget = (it) =>
+          `${it.personName}: ${it.rawText || ""} ${(it.files || []).map((f) => f.path).join(" ")}`;
+        let byteTrimmed =
+          bgBudget > 0
+            ? trimBackgroundItemsByBytes(countCapped, formatIdleForBudget, bgBudget)
+            : { kept: [], droppedCount: countCapped.length, totalBytes: 0 };
+
+        // In digest-only mode, guarantee at least the newest idle item (safely UTF-8 truncated)
+        // when even a single idle message exceeds bgBudget (fixes R7 B1).
+        if (isDigestOnly && countCapped.length > 0 && byteTrimmed.kept.length === 0) {
+          const newestIdle = countCapped[countCapped.length - 1];
+          const idleFixedBytes = Buffer.byteLength(
+            `${newestIdle.personName || ""}:  ${(newestIdle.files || []).map((f) => f.path).join(" ")}`,
+            "utf8"
+          );
+          const idleTextBudget = Math.max(128, Math.max(2048, bgBudget) - idleFixedBytes - 16);
+          const truncatedIdle = {
+            ...newestIdle,
+            rawText: truncateTextByUtf8Bytes(newestIdle.rawText || "", idleTextBudget),
+          };
+          byteTrimmed = {
+            kept: [truncatedIdle],
+            droppedCount: countCapped.length - 1,
+            totalBytes: Buffer.byteLength(formatIdleForBudget(truncatedIdle), "utf8"),
+          };
+        }
+
+        trimmedByChannel.set(ck, {
+          idles: byteTrimmed.kept,
+          directs,
+          droppedIdleCount: droppedByCount + byteTrimmed.droppedCount,
+          deferredDirectCount,
+          discardedDirectCount,
+        });
+        batch.push(...byteTrimmed.kept, ...directs);
+      }
+
+      const channelsMeta = new Map();
+      for (const ck of channelOrder) {
+        const { idles, directs } = trimmedByChannel.get(ck);
+        const allItems = [...idles, ...directs];
+        if (allItems.length === 0) continue;
+        const lastDirect = directs[directs.length - 1] || allItems[allItems.length - 1];
+        if (!lastDirect) continue;
+        channelsMeta.set(ck, {
+          kind: lastDirect.kind,
+          replyTarget: lastDirect.replyTarget,
+          batchTargets: directs.length > 0 ? directs.map((x) => x.replyTarget) : allItems.map((x) => x.replyTarget),
+        });
+      }
+
+      if (batch.length === 0 || channelsMeta.size === 0) {
+        logger.warn(`[FLUSH] Skipping empty batch after trimming (channels=${channelOrder.join(",")})`);
+        return;
+      }
+
+      const directBatchItems = batch.filter((x) => x.directWake);
+      const latestItem = directBatchItems[directBatchItems.length - 1] || batch[batch.length - 1];
+      if (!latestItem) return;
+      const sessionKey = SESSION_SCOPE === "channel" ? latestItem.chatKey : "__global__";
+      const sessionRec = getSessionRecord(sessionKey);
+      const paths = await getChannelPaths(latestItem.chatKey);
+
+      turnId = crypto.randomUUID();
+      const allDirectOwners = directBatchItems.length > 0 && directBatchItems.every((x) => x.isOwner);
+      const turnState = {
+        mode: isDigestOnly ? "digest" : "answer",
+        allowedTools: isDigestOnly ? DIGEST_TOOLS : ALL_ANSWER_TOOLS,
+        defaultChatKey: latestItem.chatKey,
+        workspaceDir: paths.workspaceDir,
+        generatedDir: paths.generatedDir,
+        stickersDir: paths.stickersDir,
+        memoryFile: paths.memoryFile,
+        channels: channelsMeta,
+        sentCount: 0,
+        sentIds: [],
+        imageGenCount: 0,
+        allowSend: !isDigestOnly,
+        allowMemoryWrite: !isDigestOnly,
+        isSystemMemoryTurn: false,
+        hasOwner: allDirectOwners,
+        createdAt: Date.now(),
+      };
+      activeTurns.set(turnId, turnState);
+
+      if (allDiscardedDirects.length > 0) {
+        const notifyBySender = new Map();
+        for (const item of allDiscardedDirects) {
+          if (!item?.replyTarget) continue;
+          notifyBySender.set(`${item.chatKey}:${item.personId || ""}`, item);
+        }
+        for (const item of notifyBySender.values()) {
+          logger.warn(
+            `[OVERFLOW_DROP] chat=${item.chatKey} who=${item.personId || "unknown"} requeueCount=${item.requeueCount || 0}`
+          );
+          try {
+            await Promise.resolve(bot.sendText(item.replyTarget, "消息过多，请稍后重发。"));
+          } catch (err) {
+            logger.warn(`[OVERFLOW_NOTIFY ERR] ${item.chatKey}:`, err?.message || err);
+          }
         }
       }
 
-      const bgBudget = Math.max(0, channelTotalBudget - usedDirectBytes);
-      const byteTrimmed =
-        bgBudget > 0
-          ? trimBackgroundItemsByBytes(
-              countCapped,
-              (it) => `${it.personName}: ${it.rawText || ""} ${(it.files || []).map((f) => f.path).join(" ")}`,
-              bgBudget
-            )
-          : { kept: [], droppedCount: countCapped.length, totalBytes: 0 };
-      trimmedByChannel.set(ck, {
-        idles: byteTrimmed.kept,
-        directs,
-        droppedIdleCount: droppedByCount + byteTrimmed.droppedCount,
-        droppedDirectCount,
-      });
-      batch.push(...byteTrimmed.kept, ...directs);
-    }
-
-    const channelsMeta = new Map();
-    for (const ck of channelOrder) {
-      const { idles, directs } = trimmedByChannel.get(ck);
-      const allItems = [...idles, ...directs];
-      const lastDirect = directs[directs.length - 1] || allItems[allItems.length - 1];
-      channelsMeta.set(ck, {
-        kind: lastDirect.kind,
-        replyTarget: lastDirect.replyTarget,
-        batchTargets: directs.length > 0 ? directs.map((x) => x.replyTarget) : allItems.map((x) => x.replyTarget),
-      });
-    }
-
-    const directBatchItems = batch.filter((x) => x.directWake);
-    const latestItem = directBatchItems[directBatchItems.length - 1] || batch[batch.length - 1];
-    const sessionKey = SESSION_SCOPE === "channel" ? latestItem.chatKey : "__global__";
-    const sessionRec = getSessionRecord(sessionKey);
-    const paths = await getChannelPaths(latestItem.chatKey);
-
-    const turnId = crypto.randomUUID();
-    const allDirectOwners = directBatchItems.length > 0 && directBatchItems.every((x) => x.isOwner);
-    const turnState = {
-      mode: isDigestOnly ? "digest" : "answer",
-      allowedTools: isDigestOnly ? DIGEST_TOOLS : ALL_ANSWER_TOOLS,
-      defaultChatKey: latestItem.chatKey,
-      workspaceDir: paths.workspaceDir,
-      generatedDir: paths.generatedDir,
-      stickersDir: paths.stickersDir,
-      memoryFile: paths.memoryFile,
-      channels: channelsMeta,
-      sentCount: 0,
-      sentIds: [],
-      imageGenCount: 0,
-      allowSend: !isDigestOnly,
-      allowMemoryWrite: !isDigestOnly,
-      isSystemMemoryTurn: false,
-      hasOwner: allDirectOwners,
-      createdAt: Date.now(),
-    };
-    activeTurns.set(turnId, turnState);
-
-    try {
       if (isSessionDueForIdleRotate(sessionRec)) {
         await performMemorySaveAndRotate(sessionKey, sessionRec, "pre-turn-idle");
       }
@@ -2373,12 +2528,15 @@ export async function createBotApp(options = {}) {
       } else {
         lines.push("=== 当前需要解答的 [已@你] 消息（优先且仅针对此处作答） ===");
         for (const ck of channelOrder) {
-          const { directs, droppedDirectCount } = trimmedByChannel.get(ck);
+          const { directs, deferredDirectCount, discardedDirectCount } = trimmedByChannel.get(ck);
           if (directs.length === 0) continue;
           const kindLabel = directs[0].kind === "group" ? "群聊" : "私聊";
           lines.push(`[${ck}] (${kindLabel})`);
-          if (droppedDirectCount > 0) {
-            lines.push(`（另有 ${droppedDirectCount} 条更早同批 @ 消息超出单轮字节上限，可调 qq_get_recent_messages 查看）`);
+          if (deferredDirectCount > 0) {
+            lines.push(`（另有 ${deferredDirectCount} 条更早同批 @ 消息超出本轮字节上限，已自动排入下一轮继续处理，本轮请仅针对下方消息作答）`);
+          }
+          if (discardedDirectCount > 0) {
+            lines.push(`（另有 ${discardedDirectCount} 条更早 @ 消息超出队列/重试上限，已提示发送者稍后重发）`);
           }
           directs.forEach((item, idx) => {
             const hhmmss = new Date(item.receivedAt).toTimeString().slice(0, 8);
@@ -2595,7 +2753,7 @@ export async function createBotApp(options = {}) {
     } catch (err) {
       logger.error("[FLUSH ERROR]", err?.stack || err);
     } finally {
-      activeTurns.delete(turnId);
+      if (turnId) activeTurns.delete(turnId);
       runnerBusy = false;
       if (!shuttingDown) {
         if (hasFlushableWork()) scheduleFlush();
@@ -2732,17 +2890,18 @@ export async function createBotApp(options = {}) {
       return true;
     }
 
-    // Return ONLY the sender's own raw IDs so operators can bootstrap OWNER_OPENIDS & ALLOWED_GROUPS (fixes N5)
+    // Return ONLY the sender's own raw IDs so operators can bootstrap OWNER_OPENIDS & ALLOWED_GROUPS (fixes N5 & R3-3)
     if (rawText === "/myid") {
       const rawAuthor = msg?.raw?.author || {};
-      const lines = ["你的原始 ID 信息（仅展示发送者本人）："];
+      const lines = [];
       if (msg.kind === "group") {
+        lines.push("你的原始 ID 信息（以下信息对群内可见）：");
         lines.push(`- member_openid: ${rawAuthor.member_openid || primarySenderId || "(未知)"}`);
-        if (rawAuthor.union_openid) lines.push(`- union_openid: ${rawAuthor.union_openid}`);
         if (groupId) lines.push(`- 当前群 group_openid: ${groupId}`);
         lines.push(`- chatKey: ${chatKey}`);
-        lines.push("提示：可将 member_openid 填入 OWNER_OPENIDS，将 group_openid 填入 ALLOWED_GROUPS。");
+        lines.push("提示：可将 member_openid 填入 OWNER_OPENIDS，将 group_openid 填入 ALLOWED_GROUPS（如需查看 union_openid 请私聊发送 /myid）。");
       } else {
+        lines.push("你的原始 ID 信息（仅私聊可见）：");
         lines.push(`- user_openid: ${rawAuthor.user_openid || primarySenderId || "(未知)"}`);
         if (rawAuthor.union_openid) lines.push(`- union_openid: ${rawAuthor.union_openid}`);
         lines.push(`- chatKey: ${chatKey}`);
@@ -3228,6 +3387,7 @@ export async function createBotApp(options = {}) {
       SANDBOX_PREFLIGHT,
       SANDBOX_PREFLIGHT_USERNS,
       SANDBOX_PREFLIGHT_SETTINGS,
+      AGY_SETTINGS_ALLOW_EXTRA,
       MCP_HOST,
       MCP_PORT: boundMcpPort,
     },

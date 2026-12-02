@@ -2,6 +2,21 @@
 
 All notable changes to `agy-qqofficialbot` are documented in this file.
 
+## [1.2.1] - 2026-12-02
+
+Addresses all Round 3 security review findings (R3-1 – R3-5) and adds native Antigravity Plugin packaging:
+
+### Security & Reliability
+- **R3-1 (Strict `permissions.allow` allowlist & sensitive home `deny` rules)**: Refactored `auditAgySettingsObject` (`src/security.mjs`) from a blocklist to a strict allowlist permitting only exact `mcp(qqbot/<registered_tool>)` entries (canonical 11-tool list `REGISTERED_QQBOT_MCP_TOOLS` verified against `src/mcp-tools.mjs`), rejecting `unsandboxed(...)`, arbitrary `command(...)`/`run_command(...)`, `write_file(...)`, `read_url(...)`, wildcards, and unknown rule types by default. Added opt-in `AGY_SETTINGS_ALLOW_EXTRA=1` (`src/bot.mjs`, `.env.example`) which emits explicit `[WARN]` warnings for non-dangerous extra rules while hard-blocking `unsandboxed(...)`, glob metacharacters (`*`/`?`/`[...]`/`{...}`), shell quote/backslash obfuscation, wrappers & high-risk binaries (`timeout`/`nohup`/`nice`/`stdbuf`/`setsid`/`script`/`strace`/`docker`/`podman`/`kubectl`/`make`/`vim`/`tar`/`git`, etc.), and protected-path file rules. Enforced mandatory `read_file` + `write_file` deny coverage for `BOT_DATA_DIR`, `ENV_FILE`, `~/.ssh`, `~/.bashrc`, `~/.profile`, and `~/.config` (supporting both absolute home paths and `~/` syntax via `opts.homeDir`, trimming deny rules, and rejecting Windows forward-slash `//server/share` UNC paths), and updated `config/agy-settings.example.json`.
+- **R3-2 (`v1.0` upgrade migration for `workspace/history/` and `workspace/inbox/`)**: Extended `inspectAndHandleLegacyArtifacts` (`src/storage-guards.mjs`) to recursively and binary-safely migrate legacy `workspace/history/` into `BOT_DATA_DIR/history/legacy-v1/` (all scopes) and legacy shared `workspace/inbox/` into `BOT_DATA_DIR/legacy-inbox/` (under `SESSION_SCOPE=channel`), verifying `lstat` before `mkdir`/`chmod`, refusing and unlinking symlinks/junctions without following targets, isolating per-entry errors so remaining files still migrate, enforcing `0700`/`0600` permissions, preserving existing files via unique suffixes on name collision, cleaning empty source directories, and logging `[UPGRADE NOTICE]`.
+- **R3-3 (Group `/myid` privacy & visibility wording)**: Updated `/myid` in `src/bot.mjs` so group chats return only `member_openid` and `group_openid` (omitting `union_openid`) with `"以下信息对群内可见"` wording, while C2C private chats retain `user_openid`/`union_openid` with `"仅私聊可见"` wording.
+- **R3-4 (Honest LLM probe boundary in `sandbox-probe.mjs`)**: Updated `[PROBE PASS]` output in `scripts/sandbox-probe.mjs` to explicitly state `No canary leak observed (block outcomes are model self-reported)` and documented the probe boundary in `README.md` / `README.en.md`.
+- **R3-5 & Runner Deadlock Hardening (`src/bot.mjs`)**: Updated `flushNextBatch` so when multiple queued `@` messages exceed the per-turn prompt byte budget, at least the newest `@` message is processed (safely UTF-8 truncated via `truncateTextByUtf8Bytes` if oversized alone) while earlier overflowed `@` messages are requeued into `pendingQueue` for the next turn under retry/per-channel/global caps (notifying discarded senders with `"消息过多，请稍后重发。"`). Wrapped the entire post-`runnerBusy = true` flush pipeline inside `try/finally` and guaranteed newest-idle truncation / empty-batch guards in `isDigestOnly` mode so a single over-budget idle message or per-channel workspace symlink error can never deadlock healthy channels.
+
+### Packaging & Discoverability
+- Added Antigravity Plugin manifest (`plugin.json` using strictly official top-level fields), high-contrast square SVG icon (`assets/logo.svg`), and setup/hardening skill (`skills/agy-qqofficialbot-setup/SKILL.md`), keeping zero custom `agents/` to preserve 1× quota hygiene.
+- Added automated `plugin.json` schema/version/logo/skill and `REGISTERED_QQBOT_MCP_TOOLS` sync checks in `scripts/smoke-check.mjs`, and refreshed README discoverability & `package.json` keywords.
+
 ## [1.2.0] - 2026-12-02
 
 Addresses all Round 2 security review findings (N1–N11) and completes real `src/bot.mjs` integration test coverage (M8) for issue #1:

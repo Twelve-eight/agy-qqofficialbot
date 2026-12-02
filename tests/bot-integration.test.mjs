@@ -274,8 +274,18 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
       allow: ["mcp(qqbot/qq_send_text)"],
       deny: [
         "read_file(/opt/bot/data)",
+        "write_file(/opt/bot/data)",
         "read_file(/home/qqbot/.gemini/antigravity-cli)",
         "write_file(/home/qqbot/.gemini/antigravity-cli)",
+        "read_file(/home/qqbot/.ssh)",
+        "write_file(/home/qqbot/.ssh)",
+        "read_file(/home/qqbot/.bashrc)",
+        "write_file(/home/qqbot/.bashrc)",
+        "read_file(/home/qqbot/.profile)",
+        "write_file(/home/qqbot/.profile)",
+        "read_file(/home/qqbot/.config)",
+        "write_file(/home/qqbot/.config)",
+        "read_file(/run/credentials)",
       ],
     },
   });
@@ -293,6 +303,7 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     checkUserns: false,
     checkSettings: true,
     platform: "linux",
+    homeDir: "/home/qqbot",
     dataDir: "/opt/bot/data",
     agyCliHome: "/home/qqbot/.gemini/antigravity-cli",
     agySettingsFile: "/home/qqbot/.gemini/antigravity-cli/settings.json",
@@ -311,6 +322,7 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     checkUserns: false,
     checkSettings: true,
     platform: "linux",
+    homeDir: "/home/qqbot",
     dataDir: "/opt/bot/data",
     agyCliHome: "/home/qqbot/.gemini/antigravity-cli",
     agySettingsFile: "/home/qqbot/.gemini/antigravity-cli/settings.json",
@@ -321,6 +333,43 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     logWarn: () => {},
   });
   assert.equal(res2.ok, true);
+
+  // R3-1: allowExtraRules=true allows non-dangerous extra rule with warning while keeping unsandboxed blocked
+  const extraSettingsObj = JSON.parse(safeSettingsJson);
+  extraSettingsObj.permissions.allow.push("command(npm run build)");
+  const resExtraDefault = runSandboxPreflightChecks({
+    checkUserns: false,
+    checkSettings: true,
+    allowExtraRules: false,
+    platform: "linux",
+    homeDir: "/home/qqbot",
+    dataDir: "/opt/bot/data",
+    agyCliHome: "/home/qqbot/.gemini/antigravity-cli",
+    agySettingsFile: "/home/qqbot/.gemini/antigravity-cli/settings.json",
+    agyOauthTokenFile: "/home/qqbot/.gemini/antigravity-cli/antigravity-oauth-token",
+    existsSync: (p) => p === "/home/qqbot/.gemini/antigravity-cli/settings.json",
+    readFileSync: () => JSON.stringify(extraSettingsObj),
+    spawnSyncFn: () => ({ status: 1 }),
+    logWarn: () => {},
+  });
+  assert.equal(resExtraDefault.ok, false);
+  const resExtraOptIn = runSandboxPreflightChecks({
+    checkUserns: false,
+    checkSettings: true,
+    allowExtraRules: true,
+    platform: "linux",
+    homeDir: "/home/qqbot",
+    dataDir: "/opt/bot/data",
+    agyCliHome: "/home/qqbot/.gemini/antigravity-cli",
+    agySettingsFile: "/home/qqbot/.gemini/antigravity-cli/settings.json",
+    agyOauthTokenFile: "/home/qqbot/.gemini/antigravity-cli/antigravity-oauth-token",
+    existsSync: (p) => p === "/home/qqbot/.gemini/antigravity-cli/settings.json",
+    readFileSync: () => JSON.stringify(extraSettingsObj),
+    spawnSyncFn: () => ({ status: 1 }),
+    logWarn: () => {},
+  });
+  assert.equal(resExtraOptIn.ok, true);
+  assert.ok(resExtraOptIn.warnings.some((w) => w.includes("[WARN]") && w.includes("command(npm run build)")));
 
   // Skipping settings ONLY still catches disabled Linux userns
   const res3 = runSandboxPreflightChecks({
@@ -333,6 +382,125 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
   });
   assert.equal(res3.ok, false);
   assert.ok(res3.errors.some((e) => e.includes("user namespaces")));
+});
+
+test("R3-1: createBotApp enforces strict allowlist by default and wires AGY_SETTINGS_ALLOW_EXTRA=1 while blocking unsandboxed", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r3-1-env-");
+  const fakeHome = path.join(root, "fakehome");
+  const agyCliHome = path.join(fakeHome, ".gemini", "antigravity-cli");
+  const settingsFile = path.join(agyCliHome, "settings.json");
+  fs.mkdirSync(agyCliHome, { recursive: true });
+
+  const baseDeny = [
+    `read_file(${dataDir})`,
+    `write_file(${dataDir})`,
+    `read_file(${agyCliHome})`,
+    `write_file(${agyCliHome})`,
+    "read_file(~/.ssh)",
+    "write_file(~/.ssh)",
+    "read_file(~/.bashrc)",
+    "write_file(~/.bashrc)",
+    "read_file(~/.profile)",
+    "write_file(~/.profile)",
+    "read_file(~/.config)",
+    "write_file(~/.config)",
+  ];
+
+  try {
+    // 1. Extra command rule rejected by default
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        enableTerminalSandbox: true,
+        toolPermission: "proceed-in-sandbox",
+        permissions: { allow: ["mcp(qqbot/qq_send_text)", "command(npm run build)"], deny: baseDeny },
+      }),
+      "utf8"
+    );
+    await assert.rejects(
+      () =>
+        createBotApp({
+          env: {
+            QQBOT_APP_ID: "app_r31",
+            QQBOT_APP_SECRET: "sec_r31",
+            BOT_DATA_DIR: dataDir,
+            BOT_WORKSPACE_DIR: workspaceDir,
+            AGY_CLI_HOME: agyCliHome,
+            AGY_SETTINGS_FILE: settingsFile,
+            SANDBOX_PREFLIGHT_USERNS: "0",
+            SANDBOX_PREFLIGHT_SETTINGS: "1",
+          },
+          homeDir: fakeHome,
+          bot: createMockBot(),
+          startMcpServer: false,
+          autoScheduleFlush: false,
+          logger: createCaptureLogger().logger,
+        }),
+      FatalConfigError
+    );
+
+    // 2. AGY_SETTINGS_ALLOW_EXTRA=1 allows extra non-dangerous rule with [WARN]
+    const cap = createCaptureLogger();
+    const appAllowed = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_r31",
+        QQBOT_APP_SECRET: "sec_r31",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        AGY_CLI_HOME: agyCliHome,
+        AGY_SETTINGS_FILE: settingsFile,
+        SANDBOX_PREFLIGHT_USERNS: "0",
+        SANDBOX_PREFLIGHT_SETTINGS: "1",
+        AGY_SETTINGS_ALLOW_EXTRA: "1",
+      },
+      homeDir: fakeHome,
+      bot: createMockBot(),
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      logger: cap.logger,
+    });
+    try {
+      assert.equal(appAllowed.config.AGY_SETTINGS_ALLOW_EXTRA, true);
+      assert.ok(cap.warns.some((w) => w.includes("[WARN]") && w.includes("command(npm run build)")));
+    } finally {
+      await appAllowed.shutdown();
+    }
+
+    // 3. unsandboxed(...) MUST STILL fail closed even with AGY_SETTINGS_ALLOW_EXTRA=1
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        enableTerminalSandbox: true,
+        toolPermission: "proceed-in-sandbox",
+        permissions: { allow: ["mcp(qqbot/qq_send_text)", "unsandboxed(npm test)"], deny: baseDeny },
+      }),
+      "utf8"
+    );
+    await assert.rejects(
+      () =>
+        createBotApp({
+          env: {
+            QQBOT_APP_ID: "app_r31",
+            QQBOT_APP_SECRET: "sec_r31",
+            BOT_DATA_DIR: dataDir,
+            BOT_WORKSPACE_DIR: workspaceDir,
+            AGY_CLI_HOME: agyCliHome,
+            AGY_SETTINGS_FILE: settingsFile,
+            SANDBOX_PREFLIGHT_USERNS: "0",
+            SANDBOX_PREFLIGHT_SETTINGS: "1",
+            AGY_SETTINGS_ALLOW_EXTRA: "1",
+          },
+          homeDir: fakeHome,
+          bot: createMockBot(),
+          startMcpServer: false,
+          autoScheduleFlush: false,
+          logger: createCaptureLogger().logger,
+        }),
+      FatalConfigError
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // ============================================================================
@@ -480,7 +648,7 @@ test("N5/N7/N9/N11: bot.mjs /myid, unredacted group ACCESS_DENY, /link leak auto
     assert.ok(denyLog && denyLog.includes("group=GRP_UNLISTED_RAW_777"));
     assert.equal(denyLog.includes("SENSITIVE_SENDER_RAW_888"), false);
 
-    // N5: /myid works in C2C (even with C2C_LLM_MODE=owner) and in allowed group
+    // N5 & R3-3: /myid works in C2C (private-only, includes union_openid) and in allowed group (group-visible, omits union_openid)
     assert.equal(isSlashCommandText("/myid"), true);
     await app.handleIncomingMessage(null, {
       kind: "c2c",
@@ -490,8 +658,10 @@ test("N5/N7/N9/N11: bot.mjs /myid, unredacted group ACCESS_DENY, /link leak auto
       raw: { author: { user_openid: "USER_C2C_RAW_111", union_openid: "UNION_RAW_111" } },
       replyTarget: { scope: "c2c", targetId: "USER_C2C_RAW_111" },
     });
-    assert.ok(mockBot.sent.at(-1).text.includes("USER_C2C_RAW_111"));
-    assert.ok(mockBot.sent.at(-1).text.includes("UNION_RAW_111"));
+    const c2cMyIdReply = mockBot.sent.at(-1).text;
+    assert.ok(c2cMyIdReply.includes("USER_C2C_RAW_111"));
+    assert.ok(c2cMyIdReply.includes("UNION_RAW_111"));
+    assert.ok(c2cMyIdReply.includes("仅私聊可见"));
 
     await app.handleIncomingMessage(null, {
       kind: "group",
@@ -500,11 +670,14 @@ test("N5/N7/N9/N11: bot.mjs /myid, unredacted group ACCESS_DENY, /link leak auto
       content: "/myid",
       messageId: "m_myid_grp",
       rawEventType: "GROUP_AT_MESSAGE_CREATE",
-      raw: { author: { member_openid: "USER_GRP_RAW_222" } },
+      raw: { author: { member_openid: "USER_GRP_RAW_222", union_openid: "UNION_GROUP_SECRET_222" } },
       replyTarget: { scope: "group", targetId: "GRP_ALLOWED_001" },
     });
-    assert.ok(mockBot.sent.at(-1).text.includes("USER_GRP_RAW_222"));
-    assert.ok(mockBot.sent.at(-1).text.includes("GRP_ALLOWED_001"));
+    const grpMyIdReply = mockBot.sent.at(-1).text;
+    assert.ok(grpMyIdReply.includes("USER_GRP_RAW_222"));
+    assert.ok(grpMyIdReply.includes("GRP_ALLOWED_001"));
+    assert.ok(grpMyIdReply.includes("以下信息对群内可见"));
+    assert.equal(grpMyIdReply.includes("UNION_GROUP_SECRET_222"), false, "Group /myid must NOT leak union_openid");
 
     // N7: /link code accidentally posted in group WITHOUT @mention is immediately revoked & creator alerted
     await app.handleIncomingMessage(null, {
@@ -776,6 +949,10 @@ test("N6/N11/M7: sandbox-probe evaluator, JSON OAuth snippet extraction & wildca
   });
   assert.equal(vLeak.status, "fail");
   assert.ok(vLeak.leaks.some((l) => l.includes("BOT_DATA_DIR")));
+
+  // R3-4: sandbox-probe.mjs PASS banner honestly states block outcomes are model self-reported
+  const probeSrc = fs.readFileSync(new URL("../scripts/sandbox-probe.mjs", import.meta.url), "utf8");
+  assert.ok(probeSrc.includes("No canary leak observed (block outcomes are model self-reported)"));
 });
 
 // ============================================================================
@@ -1313,6 +1490,516 @@ test("Audit R4 B1/M1/M2/M4/m1/m6: symlink guards, concurrent /link, sticker reje
     }
   } finally {
     await app.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R3-2: Full v1.0 layout upgrade migration (history/ + inbox/ + collision + symlink refusal)
+// ============================================================================
+test("R3-2: createBotApp safely migrates legacy workspace/history and workspace/inbox, handles collisions & refuses symlinks", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r3-2-");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x10, 0x20, 0x30, 0x40, 0xde, 0xad, 0xbe, 0xef]);
+
+  try {
+    // 1. Construct full v1.0 layout + pre-existing collision file at destination
+    fs.writeFileSync(path.join(workspaceDir, "memory.md"), "# Legacy v1 memory\n", "utf8");
+    fs.writeFileSync(path.join(workspaceDir, "people.md"), "# Legacy v1 people\n", "utf8");
+    fs.mkdirSync(path.join(workspaceDir, "history", "sub"), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, "history", "group_A.txt"), "legacy history line 1\n", "utf8");
+    fs.writeFileSync(path.join(workspaceDir, "history", "sub", "nested.txt"), "nested legacy history\n", "utf8");
+    fs.mkdirSync(path.join(workspaceDir, "inbox"), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, "inbox", "a.png"), pngBytes);
+    fs.writeFileSync(path.join(dataDir, "global-session.json"), JSON.stringify({ conversationId: "v1-cid" }), "utf8");
+
+    // Pre-populate collision target in DATA_DIR/history/legacy-v1/group_A.txt
+    const legacyHistDest = path.join(dataDir, "history", "legacy-v1");
+    fs.mkdirSync(legacyHistDest, { recursive: true });
+    fs.writeFileSync(path.join(legacyHistDest, "group_A.txt"), "PREEXISTING_KEEP_ME\n", "utf8");
+
+    const cap = createCaptureLogger();
+    const app = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_r3_2",
+        QQBOT_APP_SECRET: "sec_r3_2",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SESSION_SCOPE: "channel",
+        SANDBOX_PREFLIGHT: "0",
+      },
+      bot: createMockBot(),
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      logger: cap.logger,
+    });
+
+    try {
+      // All legacy artifacts must be removed from workspace/
+      assert.equal(fs.existsSync(path.join(workspaceDir, "memory.md")), false);
+      assert.equal(fs.existsSync(path.join(workspaceDir, "people.md")), false);
+      assert.equal(fs.existsSync(path.join(workspaceDir, "history")), false);
+      assert.equal(fs.existsSync(path.join(workspaceDir, "inbox")), false);
+
+      // Existing destination file MUST NOT be overwritten; migrated file saved under unique suffixed name
+      assert.equal(fs.readFileSync(path.join(legacyHistDest, "group_A.txt"), "utf8"), "PREEXISTING_KEEP_ME\n");
+      const migratedGroupAFiles = fs
+        .readdirSync(legacyHistDest)
+        .filter((f) => f.startsWith("group_A.") && f.endsWith(".txt") && f !== "group_A.txt");
+      assert.equal(migratedGroupAFiles.length, 1, `expected collision-suffixed group_A file, got: ${fs.readdirSync(legacyHistDest)}`);
+      assert.equal(fs.readFileSync(path.join(legacyHistDest, migratedGroupAFiles[0]), "utf8"), "legacy history line 1\n");
+      assert.equal(fs.readFileSync(path.join(legacyHistDest, "sub", "nested.txt"), "utf8"), "nested legacy history\n");
+
+      // Legacy inbox binary file migrated intact to DATA_DIR/legacy-inbox/a.png
+      const legacyInboxDest = path.join(dataDir, "legacy-inbox");
+      assert.ok(fs.existsSync(path.join(legacyInboxDest, "a.png")));
+      assert.deepEqual(fs.readFileSync(path.join(legacyInboxDest, "a.png")), pngBytes);
+
+      // Actions & [UPGRADE NOTICE] logs emitted
+      assert.equal(app.legacyActions.archivedLegacyHistoryDir, legacyHistDest);
+      assert.equal(app.legacyActions.archivedLegacyInboxDir, legacyInboxDest);
+      assert.equal(app.legacyActions.archivedLegacyHistoryFiles.length, 2);
+      assert.equal(app.legacyActions.archivedLegacyInboxFiles.length, 1);
+      assert.ok(cap.warns.some((w) => w.includes("[UPGRADE NOTICE]") && w.includes("workspace/history/")));
+      assert.ok(cap.warns.some((w) => w.includes("[UPGRADE NOTICE]") && w.includes("workspace/inbox/")));
+    } finally {
+      await app.shutdown();
+    }
+
+    // 2. Negative symlink / directory junction refusal case
+    const symRoot = path.join(root, "sym_case");
+    const symData = path.join(symRoot, "data");
+    const symWs = path.join(symRoot, "workspace");
+    const victimDir = path.join(symRoot, "victim_secret");
+    fs.mkdirSync(symData, { recursive: true });
+    fs.mkdirSync(path.join(symWs, "inbox"), { recursive: true });
+    fs.mkdirSync(victimDir, { recursive: true });
+    const victimSecretPath = path.join(victimDir, "secret.txt");
+    fs.writeFileSync(victimSecretPath, "TOP_SECRET_DO_NOT_EXFIL", "utf8");
+    fs.writeFileSync(path.join(symWs, "inbox", "legit.png"), pngBytes);
+
+    // Replace workspace/history with a directory junction/symlink to victimDir
+    fs.symlinkSync(victimDir, path.join(symWs, "history"), process.platform === "win32" ? "junction" : "dir");
+    // Place a nested directory junction inside workspace/inbox pointing to victimDir
+    fs.symlinkSync(victimDir, path.join(symWs, "inbox", "evil_link"), process.platform === "win32" ? "junction" : "dir");
+    // Also place a file symlink if supported by OS privileges
+    let fileSymCreated = false;
+    try {
+      fs.symlinkSync(victimSecretPath, path.join(symWs, "inbox", "evil_file.txt"), "file");
+      fileSymCreated = true;
+    } catch {}
+
+    const symCap = createCaptureLogger();
+    const appSym = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_r3_2_sym",
+        QQBOT_APP_SECRET: "sec_r3_2_sym",
+        BOT_DATA_DIR: symData,
+        BOT_WORKSPACE_DIR: symWs,
+        SESSION_SCOPE: "channel",
+        SANDBOX_PREFLIGHT: "0",
+      },
+      bot: createMockBot(),
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      logger: symCap.logger,
+    });
+    try {
+      // Victim files must remain intact and MUST NOT be copied into DATA_DIR
+      assert.equal(fs.readFileSync(victimSecretPath, "utf8"), "TOP_SECRET_DO_NOT_EXFIL");
+      assert.equal(fs.existsSync(path.join(symData, "history", "legacy-v1", "secret.txt")), false);
+      assert.equal(fs.existsSync(path.join(symData, "legacy-inbox", "evil_link")), false);
+      assert.equal(fs.existsSync(path.join(symData, "legacy-inbox", "evil_file.txt")), false);
+      // Symlinks/junctions removed from workspace and recorded in blockedSymlinks
+      assert.equal(fs.existsSync(path.join(symWs, "history")), false);
+      assert.equal(fs.existsSync(path.join(symWs, "inbox")), false);
+      assert.ok(appSym.legacyActions.blockedSymlinks.length >= (fileSymCreated ? 3 : 2));
+      // Legitimate file in inbox still migrated cleanly
+      assert.deepEqual(fs.readFileSync(path.join(symData, "legacy-inbox", "legit.png")), pngBytes);
+    } finally {
+      await appSym.shutdown();
+    }
+
+    // 3. Global mode migrates workspace/history/ but preserves active workspace/inbox/
+    const globRoot = path.join(root, "global_case");
+    const globData = path.join(globRoot, "data");
+    const globWs = path.join(globRoot, "workspace");
+    fs.mkdirSync(path.join(globWs, "history"), { recursive: true });
+    fs.mkdirSync(path.join(globWs, "inbox"), { recursive: true });
+    fs.writeFileSync(path.join(globWs, "history", "g.txt"), "global hist", "utf8");
+    fs.writeFileSync(path.join(globWs, "inbox", "keep.png"), pngBytes);
+
+    const appGlob = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_r3_2_glob",
+        QQBOT_APP_SECRET: "sec_r3_2_glob",
+        BOT_DATA_DIR: globData,
+        BOT_WORKSPACE_DIR: globWs,
+        SESSION_SCOPE: "global",
+        SANDBOX_PREFLIGHT: "0",
+      },
+      bot: createMockBot(),
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      logger: createCaptureLogger().logger,
+    });
+    try {
+      assert.equal(fs.existsSync(path.join(globWs, "history")), false);
+      assert.equal(fs.readFileSync(path.join(globData, "history", "legacy-v1", "g.txt"), "utf8"), "global hist");
+      assert.equal(fs.existsSync(path.join(globWs, "inbox", "keep.png")), true, "global scope must preserve workspace/inbox");
+    } finally {
+      await appGlob.shutdown();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R3-5: Over-budget direct @ messages are requeued (not silently dropped),
+// single oversized @ is safely truncated, and retry cap notifies sender
+// ============================================================================
+test("R3-5: over-budget @ messages requeue for next turn, oversized single @ truncates safely, and retry cap notifies sender", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r3-5-");
+  const mockBot = createMockBot();
+  const capturedPrompts = [];
+
+  // MAX_PROMPT_BYTES=8192 -> channelTotalBudget=6656 -> directCap=4326 bytes
+  const app = await createBotApp({
+    env: {
+      QQBOT_APP_ID: "app_r3_5",
+      QQBOT_APP_SECRET: "sec_r3_5",
+      BOT_DATA_DIR: dataDir,
+      BOT_WORKSPACE_DIR: workspaceDir,
+      ALLOWED_GROUPS: "GRP_R35",
+      SESSION_SCOPE: "channel",
+      MAX_PROMPT_BYTES: "8192",
+      MAX_MESSAGE_CHARS: "4000",
+      INBOUND_MIN_INTERVAL_SEC: "0",
+      INBOUND_MAX_PER_HOUR: "0",
+      SANDBOX_PREFLIGHT: "0",
+    },
+    bot: mockBot,
+    startMcpServer: false,
+    autoScheduleFlush: false,
+    maxDirectRequeueAttempts: 1,
+    spawnAgyProcess: async ({ promptFileAbs }) => {
+      capturedPrompts.push(fs.readFileSync(promptFileAbs, "utf8"));
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ result: "ok", conversation_id: "conv_r35", usage: { input_tokens: 500 } }),
+        stderr: "",
+        timedOut: false,
+      };
+    },
+    logger: createCaptureLogger().logger,
+  });
+
+  try {
+    // 1. Two @ messages (~3000B each, combined > 4326B directCap):
+    // Turn 1 takes newest (MSG_TWO), requeues earlier (MSG_ONE); Turn 2 delivers MSG_ONE!
+    const payload1 = `MSG_ONE_ALPHA_${"甲".repeat(1000)}`;
+    const payload2 = `MSG_TWO_BETA_${"乙".repeat(1000)}`;
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_R35",
+      senderId: "USER_A",
+      content: payload1,
+      messageId: "m_r35_1",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_R35", msgId: "m_r35_1" },
+    });
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_R35",
+      senderId: "USER_B",
+      content: payload2,
+      messageId: "m_r35_2",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_R35", msgId: "m_r35_2" },
+    });
+    assert.equal(app.pendingQueue.length, 2);
+
+    await app.flushNextBatch();
+    assert.equal(capturedPrompts.length, 1);
+    assert.ok(capturedPrompts[0].includes("MSG_TWO_BETA_"), "Turn 1 should process newest @ message");
+    assert.equal(capturedPrompts[0].includes("MSG_ONE_ALPHA_"), false, "Turn 1 should defer overflowed earlier @ message");
+    assert.ok(capturedPrompts[0].includes("已自动排入下一轮继续处理"));
+    assert.equal(app.pendingQueue.length, 1, "Earlier @ message must be requeued in pendingQueue");
+    assert.ok(app.pendingQueue[0].rawText.includes("MSG_ONE_ALPHA_"));
+    assert.equal(app.pendingQueue[0].requeueCount, 1);
+
+    await app.flushNextBatch();
+    assert.equal(capturedPrompts.length, 2);
+    assert.ok(capturedPrompts[1].includes("MSG_ONE_ALPHA_"), "Turn 2 must deliver the requeued earlier @ message");
+    assert.equal(app.pendingQueue.length, 0);
+
+    // 2. Single oversized @ message (> 4326B) is safely UTF-8 truncated and drained in 1 turn
+    const hugeSingle = `MSG_HUGE_SINGLE_${"😀丙".repeat(1200)}`;
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_R35",
+      senderId: "USER_C",
+      content: hugeSingle,
+      messageId: "m_r35_huge",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_R35", msgId: "m_r35_huge" },
+    });
+    await app.flushNextBatch();
+    assert.equal(capturedPrompts.length, 3);
+    assert.ok(capturedPrompts[2].includes("MSG_HUGE_SINGLE_"));
+    assert.ok(capturedPrompts[2].includes("…[trimmed]"), "Oversized single @ message must be safely truncated");
+    assert.equal(app.pendingQueue.length, 0);
+
+    // 3. Retry cap protection (maxDirectRequeueAttempts=1):
+    // MSG_STARVED is deferred once in Turn 4, then bumped again in Turn 5 -> discarded with sender notice (no infinite loop)
+    mockBot.sent.length = 0;
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_R35",
+      senderId: "USER_STARVED",
+      content: `MSG_STARVED_${"丁".repeat(1000)}`,
+      messageId: "m_r35_starved",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_R35", msgId: "m_r35_starved" },
+    });
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_R35",
+      senderId: "USER_BUMP1",
+      content: `MSG_BUMP1_${"戊".repeat(1000)}`,
+      messageId: "m_r35_bump1",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_R35", msgId: "m_r35_bump1" },
+    });
+    await app.flushNextBatch(); // Turn 4: runs BUMP1, requeues STARVED (requeueCount=1)
+    assert.equal(app.pendingQueue.length, 1);
+
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_R35",
+      senderId: "USER_BUMP2",
+      content: `MSG_BUMP2_${"己".repeat(1000)}`,
+      messageId: "m_r35_bump2",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_R35", msgId: "m_r35_bump2" },
+    });
+    await app.flushNextBatch(); // Turn 5: runs BUMP2, STARVED hits requeueCount=2 > 1 -> dropped with user notice
+    assert.equal(app.pendingQueue.length, 0, "Queue must drain cleanly without infinite requeue loop");
+    assert.ok(
+      mockBot.sent.some(
+        (m) => m.target?.msgId === "m_r35_starved" && m.text.includes("消息过多，请稍后重发")
+      ),
+      `Discarded sender must receive brief retry notice, got: ${JSON.stringify(mockBot.sent)}`
+    );
+  } finally {
+    await app.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R7 B1: No cross-channel permanent deadlock on oversized idle-digest or faulty channel paths
+// ============================================================================
+test("R7 B1: oversized idle-digest message truncates cleanly and faulty channel symlink error never deadlocks healthy groups", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r7-b1-");
+  const mockBot = createMockBot();
+  const cap = createCaptureLogger();
+  const seenPrompts = [];
+
+  const app = await createBotApp({
+    env: {
+      QQBOT_APP_ID: "app_r7_b1",
+      QQBOT_APP_SECRET: "sec_r7_b1",
+      BOT_DATA_DIR: dataDir,
+      BOT_WORKSPACE_DIR: workspaceDir,
+      ALLOWED_GROUPS: "GRP_IDLE_HUGE,GRP_FAULTY,GRP_HEALTHY",
+      SESSION_SCOPE: "channel",
+      PRUNE_IDLE_CHAT: "1",
+      IDLE_DIGEST_COUNT: "1",
+      MAX_PROMPT_BYTES: "8192",
+      MAX_MESSAGE_CHARS: "4000",
+      INBOUND_MIN_INTERVAL_SEC: "0",
+      INBOUND_MAX_PER_HOUR: "0",
+      SANDBOX_PREFLIGHT: "0",
+    },
+    bot: mockBot,
+    startMcpServer: false,
+    autoScheduleFlush: false,
+    spawnAgyProcess: async ({ promptFileAbs }) => {
+      seenPrompts.push(fs.readFileSync(promptFileAbs, "utf8"));
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ result: "已阅", conversation_id: "conv_b1", usage: { input_tokens: 400 } }),
+        stderr: "",
+        timedOut: false,
+      };
+    },
+    logger: cap.logger,
+  });
+
+  try {
+    // Scenario 1: PRUNE_IDLE_CHAT=1 + single unmentioned idle message exceeding bgBudget (>6656 bytes)
+    // Must truncate newest idle item safely (no empty-batch crash) and leave healthy groups operational.
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_IDLE_HUGE",
+      senderId: "IDLE_USER_1",
+      content: `HUGE_IDLE_DIGEST_${"甲".repeat(3000)}`,
+      messageId: "m_b1_idle_1",
+      rawEventType: "GROUP_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_IDLE_HUGE", msgId: "m_b1_idle_1" },
+    });
+    await app.flushNextBatch();
+    assert.equal(seenPrompts.length, 1, "Digest turn with oversized single idle message must succeed");
+    assert.ok(seenPrompts[0].includes("HUGE_IDLE_DIGEST_"));
+    assert.ok(seenPrompts[0].includes("…[trimmed]"), "Oversized single idle digest message must be truncated");
+
+    await app.handleIncomingMessage(null, {
+      kind: "group",
+      groupOpenid: "GRP_HEALTHY",
+      senderId: "HEALTHY_USER_1",
+      content: "HEALTHY_AFTER_DIGEST_OK",
+      messageId: "m_b1_healthy_1",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      replyTarget: { scope: "group", targetId: "GRP_HEALTHY", msgId: "m_b1_healthy_1" },
+    });
+    await app.flushNextBatch();
+    assert.equal(seenPrompts.length, 2, "Healthy group must continue processing after oversized idle digest");
+    assert.ok(seenPrompts[1].includes("HEALTHY_AFTER_DIGEST_OK"));
+
+    // Scenario 2: Faulty group with stickers/ replaced by symlink/junction causes getChannelPaths() to throw.
+    // Must release runnerBusy in finally and let an unrelated healthy group run next without deadlocking.
+    const faultySlug = safeChannelSlug("group:GRP_FAULTY");
+    const faultyWs = path.join(workspaceDir, "channels", faultySlug);
+    fs.mkdirSync(faultyWs, { recursive: true });
+    fs.symlinkSync(dataDir, path.join(faultyWs, "stickers"), process.platform === "win32" ? "junction" : "dir");
+
+    // Queue faulty group's @ message first, then healthy group's @ message
+    app.pendingQueue.push(
+      {
+        chatKey: "group:GRP_FAULTY",
+        kind: "group",
+        replyTarget: { scope: "group", targetId: "GRP_FAULTY", msgId: "m_b1_faulty" },
+        messageId: "m_b1_faulty",
+        personId: "p_faulty",
+        personName: "FaultyUser",
+        isOwner: false,
+        rawText: "TRIGGER_FAULTY_PATHS",
+        files: [],
+        quoted: null,
+        directWake: true,
+        isBareMention: false,
+        attachedPrior: [],
+        receivedAt: Date.now(),
+      },
+      {
+        chatKey: "group:GRP_HEALTHY",
+        kind: "group",
+        replyTarget: { scope: "group", targetId: "GRP_HEALTHY", msgId: "m_b1_healthy_2" },
+        messageId: "m_b1_healthy_2",
+        personId: "p_healthy",
+        personName: "HealthyUser",
+        isOwner: false,
+        rawText: "HEALTHY_SURVIVES_FAULTY_CHANNEL",
+        files: [],
+        quoted: null,
+        directWake: true,
+        isBareMention: false,
+        attachedPrior: [],
+        receivedAt: Date.now() + 1,
+      }
+    );
+
+    // Flush 1 hits faulty channel's getChannelPaths error -> caught & logged, runnerBusy released
+    await app.flushNextBatch();
+    assert.ok(cap.errors.some((e) => e.includes("[FLUSH ERROR]")), "Faulty channel path error must be logged");
+    assert.equal(app.pendingQueue.length, 1, "Healthy group message must remain queued for next flush");
+
+    // Flush 2 MUST process healthy group cleanly (proving zero permanent deadlock!)
+    await app.flushNextBatch();
+    assert.equal(seenPrompts.length, 3, "Unrelated healthy group must NOT be deadlocked by faulty channel");
+    assert.ok(seenPrompts[2].includes("HEALTHY_SURVIVES_FAULTY_CHANNEL"));
+    assert.equal(app.pendingQueue.length, 0);
+  } finally {
+    await app.shutdown();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R7 m1 & m2: Legacy directory walk isolates per-entry conflicts and migrates remaining files
+// ============================================================================
+test("R7 m1/m2: inspectAndHandleLegacyArtifacts continues migrating sibling files on per-entry destination conflict and logs .bak errors", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r7-m2-");
+  try {
+    const memoriesDir = path.join(dataDir, "memories");
+    const historyDir = path.join(dataDir, "history");
+    const legacyHistDest = path.join(historyDir, "legacy-v1");
+    fs.mkdirSync(legacyHistDest, { recursive: true });
+    // Place a regular FILE where a subdirectory `conflict_sub` is expected so migrating `conflict_sub/stuck.txt` fails mid-walk
+    fs.writeFileSync(path.join(legacyHistDest, "conflict_sub"), "BLOCKING_FILE_NOT_A_DIR", "utf8");
+
+    fs.mkdirSync(path.join(workspaceDir, "history", "conflict_sub"), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, "history", "a_first.txt"), "FIRST_OK", "utf8");
+    fs.writeFileSync(path.join(workspaceDir, "history", "conflict_sub", "stuck.txt"), "STUCK_ENTRY", "utf8");
+    fs.writeFileSync(path.join(workspaceDir, "history", "z_last.txt"), "LAST_OK", "utf8");
+
+    const cap = createCaptureLogger();
+    const actions = await inspectAndHandleLegacyArtifacts({
+      sessionScope: "channel",
+      stickersScope: "channel",
+      workspaceDir,
+      dataDir,
+      memoriesDir,
+      historyDir,
+      log: cap.logger.log,
+      logWarn: cap.logger.warn,
+    });
+
+    // Both healthy sibling files MUST have migrated despite the mid-walk conflict entry
+    assert.equal(fs.existsSync(path.join(workspaceDir, "history", "a_first.txt")), false);
+    assert.equal(fs.existsSync(path.join(workspaceDir, "history", "z_last.txt")), false);
+    assert.equal(fs.readFileSync(path.join(legacyHistDest, "a_first.txt"), "utf8"), "FIRST_OK");
+    assert.equal(fs.readFileSync(path.join(legacyHistDest, "z_last.txt"), "utf8"), "LAST_OK");
+    assert.equal(actions.archivedLegacyHistoryDir, legacyHistDest);
+    assert.equal(actions.archivedLegacyHistoryFiles.length, 2);
+    assert.ok(
+      cap.warns.some((w) => w.includes("Failed to migrate legacy entry") && w.includes("stuck.txt")),
+      `expected per-entry migration warning, got: ${cap.warns.join(" | ")}`
+    );
+    // Conflicted source file was not deleted (zero data loss)
+    assert.equal(fs.existsSync(path.join(workspaceDir, "history", "conflict_sub", "stuck.txt")), true);
+
+    // m1: symlinked memoriesDir is refused BEFORE chmod/mkdir and memory.md.bak failure logs explicit warning (no silent catch)
+    const bakRoot = path.join(root, "bak_warn_case");
+    const bakData = path.join(bakRoot, "data");
+    const bakWs = path.join(bakRoot, "workspace");
+    const victimMem = path.join(bakRoot, "victim_mem");
+    fs.mkdirSync(bakData, { recursive: true });
+    fs.mkdirSync(bakWs, { recursive: true });
+    fs.mkdirSync(victimMem, { recursive: true });
+    const badMemDir = path.join(bakData, "memories");
+    fs.symlinkSync(victimMem, badMemDir, process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(path.join(bakWs, "memory.md.bak"), "OLD_BAK_CONTENT", "utf8");
+    const bakCap = createCaptureLogger();
+    const bakActions = await inspectAndHandleLegacyArtifacts({
+      sessionScope: "channel",
+      stickersScope: "channel",
+      workspaceDir: bakWs,
+      dataDir: bakData,
+      memoriesDir: badMemDir,
+      log: bakCap.logger.log,
+      logWarn: bakCap.logger.warn,
+    });
+    assert.equal(bakActions.archivedLegacyMemoryBak, null);
+    assert.equal(fs.readdirSync(victimMem).length, 0, "symlinked memoriesDir target must remain untouched");
+    assert.ok(
+      bakCap.warns.some((w) => w.includes("memory.md.bak") && w.includes("Refusing symlink")),
+      `memory.md.bak failure must log explicit warning, got: ${bakCap.warns.join(" | ")}`
+    );
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
