@@ -13,11 +13,14 @@ export function createMcpHttpHandler({
   tools = [],
   handleToolCall,
   serverName = "qqbot",
-  serverVersion = "1.1.0",
+  serverVersion = "1.2.0",
   maxBodyBytes = 1024 * 1024,
+  authHint = "",
+  authWarnIntervalMs = 60_000,
   logError = (...a) => console.error(...a),
   logWarn = (...a) => console.warn(...a),
 } = {}) {
+  let lastAuthWarnAt = 0;
   const safeEnd = (res, status, headers, body = "") => {
     try {
       if (res.writableEnded || res.destroyed) return;
@@ -45,6 +48,16 @@ export function createMcpHttpHandler({
       try {
         const authCheck = validateMcpHttpRequest(req, { allowedHosts, authToken });
         if (!authCheck.ok) {
+          if (authCheck.code === 401) {
+            const now = Date.now();
+            if (now - lastAuthWarnAt >= authWarnIntervalMs) {
+              lastAuthWarnAt = now;
+              const hint = authHint ? ` Hint: ${authHint}` : "";
+              logWarn(
+                `[MCP AUTH 401] Rejected ${req.method || "?"} ${String(req.url || "").split("?")[0]} (${authCheck.reason || authCheck.msg}).${hint}`
+              );
+            }
+          }
           sendJson(res, authCheck.code, { error: authCheck.msg });
           return;
         }

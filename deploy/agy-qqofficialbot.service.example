@@ -21,7 +21,8 @@ EnvironmentFile=/etc/agy-qqofficialbot/env
 
 ExecStart=/usr/bin/node /opt/agy-qqofficialbot/src/bot.mjs
 
-# Do not tight-loop restart on fatal configuration errors (exit 1) or QQ ban/disable (exit 2)
+# Do not tight-loop restart on fatal configuration errors (exit 1) or QQ ban/disable (exit 2).
+# Transient runtime crashes / uncaughtException exit with code 3 so Restart=on-failure auto-recovers.
 Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=1 2
@@ -30,8 +31,10 @@ StandardError=journal
 
 # Filesystem & kernel hardening:
 # `-` prefix avoids 226/NAMESPACE startup failures before directories exist.
-# Keep /home/qqbot/.gemini/antigravity-cli/settings.json root-owned (0644 root:root) so a compromised
-# model turn cannot edit its own sandbox configuration.
+# Note: because /home/qqbot/.gemini/antigravity-cli is writable by qqbot (for agy runtime state),
+# POSIX directory ownership allows unlinking/recreating files inside it even if settings.json is 0644 root:root.
+# Protection against self-editing relies on `write_file(/home/qqbot/.gemini/antigravity-cli)` deny rules
+# and the OS terminal sandbox (or a separate read-only bind mount / container for stronger isolation).
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

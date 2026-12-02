@@ -253,10 +253,135 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
 
   // Relative rule MUST produce an error
   const relAudit = auditAgySettingsObject(
-    { enableTerminalSandbox: true, permissions: { deny: ["read_file(.env)"] } },
+    { enableTerminalSandbox: true, toolPermission: "proceed-in-sandbox", permissions: { deny: ["read_file(.env)"] } },
     { dataDir: "/opt/bot/data", oauthTokenPath: "/home/u/.gemini/antigravity-cli/antigravity-oauth-token" }
   );
   assert.ok(relAudit.errors.some((e) => e.includes("Non-absolute")));
+
+  // N3 & Audit M3: toolPermission whitelist, strict permissions.allow checks & root/glob deny paths
+  const baseSafeSettings = {
+    enableTerminalSandbox: true,
+    toolPermission: "proceed-in-sandbox",
+    permissions: {
+      allow: ["mcp(qqbot/qq_send_text)"],
+      deny: [
+        "read_file(/opt/bot/data)",
+        "read_file(/home/u/.gemini/antigravity-cli)",
+        "write_file(/home/u/.gemini/antigravity-cli)",
+      ],
+    },
+  };
+  const auditOpts = {
+    dataDir: "/opt/bot/data",
+    oauthTokenPath: "/home/u/.gemini/antigravity-cli/antigravity-oauth-token",
+    agyCliHome: "/home/u/.gemini/antigravity-cli",
+    platform: "linux",
+  };
+  assert.equal(auditAgySettingsObject(baseSafeSettings, auditOpts).errors.length, 0);
+  assert.equal(
+    auditAgySettingsObject({ ...baseSafeSettings, toolPermission: "request-review" }, auditOpts).errors.length,
+    0
+  );
+  assert.equal(
+    auditAgySettingsObject({ ...baseSafeSettings, toolPermission: "strict" }, auditOpts).errors.length,
+    0
+  );
+  // Root `/` and glob `/*` deny rules must be recognized without false positives
+  assert.equal(
+    auditAgySettingsObject(
+      {
+        ...baseSafeSettings,
+        permissions: {
+          allow: ["mcp(qqbot/qq_send_text)"],
+          deny: ["read_file(/)", "write_file(/home/u/.gemini/antigravity-cli/*)"],
+        },
+      },
+      auditOpts
+    ).errors.length,
+    0
+  );
+  assert.equal(
+    auditAgySettingsObject(
+      {
+        ...baseSafeSettings,
+        permissions: {
+          allow: ["mcp(qqbot/qq_send_text)"],
+          deny: ["read_file(/opt/bot/data/*)", "read_file(/home/u/.gemini/antigravity-cli/**)", "write_file(/home/u/.gemini/antigravity-cli)"],
+        },
+      },
+      auditOpts
+    ).errors.length,
+    0
+  );
+  for (const badTp of ["always-proceed", "turbo", "", undefined]) {
+    const res = auditAgySettingsObject({ ...baseSafeSettings, toolPermission: badTp }, auditOpts);
+    assert.ok(
+      res.errors.some((e) => e.includes("toolPermission")),
+      `toolPermission=${String(badTp)} must be rejected`
+    );
+  }
+  for (const badAllow of [
+    "*",
+    "**",
+    "mcp(*)",
+    "read_url(*)",
+    "run_command(*)",
+    "run_command(bash)",
+    "run_command(sh -c)",
+    "run_command((*) )",
+    "command(*)",
+    "bash(*)",
+    "write_file(*)",
+    "read_file(/)",
+    "read_file(/etc/*)",
+    "read_file(/opt/bot/data)",
+    "write_file(/home/u/.gemini/antigravity-cli)",
+    // Audit R4 M3: `..` path traversal, root collapse, relative paths, and loopback/metadata read_url
+    "read_file(/opt/bot/workspace/../data)",
+    "write_file(/home/u/.gemini/sub/../antigravity-cli)",
+    "read_file(/opt/bot/workspace/../../..)",
+    "read_file(../data)",
+    "read_url(127.0.0.1)",
+    "read_url(http://169.254.169.254)",
+    "read_url([::1])",
+    "read_url(localhost:18791)",
+    "read_url(file:///etc/passwd)",
+    // Audit R5 M2: single-slash file: URI, quoted/env/versioned/metachar shell, non-* globs, drive-relative path
+    "read_url(file:/etc/passwd)",
+    'run_command("bash" -c id)',
+    "run_command(FOO=1 bash -c id)",
+    "run_command(python3.12 -c print)",
+    "run_command(bash;id)",
+    "read_file(/opt/bot/dat?)",
+    "read_file(/opt/bot/[d]ata)",
+    "read_file(C:foo)",
+  ]) {
+    const res = auditAgySettingsObject(
+      { ...baseSafeSettings, permissions: { ...baseSafeSettings.permissions, allow: [badAllow] } },
+      auditOpts
+    );
+    assert.ok(res.errors.length > 0, `permissions.allow rule "${badAllow}" must be rejected`);
+  }
+  // Public read_url rule must remain allowed
+  assert.equal(
+    auditAgySettingsObject(
+      {
+        ...baseSafeSettings,
+        permissions: { ...baseSafeSettings.permissions, allow: ["mcp(qqbot/qq_send_text)", "read_url(https://docs.example.com/guide)"] },
+      },
+      auditOpts
+    ).errors.length,
+    0
+  );
+  // Missing write_file deny on agyCliHome MUST fail closed
+  const missingWriteDeny = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: { deny: ["read_file(/opt/bot/data)", "read_file(/home/u/.gemini/antigravity-cli)"] },
+    },
+    auditOpts
+  );
+  assert.ok(missingWriteDeny.errors.some((e) => e.includes("write_file")));
 
   // Linux userns preflight MUST fail closed when both probes are unavailable or disabled
   assert.equal(checkLinuxUsernsPreflight({ platform: "linux", maxUserNsText: null, unshareOk: null }).ok, false);
@@ -442,9 +567,13 @@ test("B2/S3/M1/M2/M3/M5/M7/M9/M10: Real storage guards + MCP tool dispatcher sec
   assert.throws(() => realResolver(brainImg, { workspaceDir: wsA, allowBrainImage: false, blockPrivateWorkspaceFiles: true }), /must stay inside/);
   assert.equal(realResolver("real.png", { workspaceDir: wsA, blockPrivateWorkspaceFiles: true }), fs.realpathSync(realPng));
 
-  // Real memory writer & random-nonce fenced reader (fixes M1)
+  // Real memory writer & random-nonce fenced reader (fixes M1 & Audit M2 control-char bypass)
   await assert.rejects(
     () => writeProtectedMemoryFile({ memoryFile: memFileA, content: "tiny", confirmShrink: false }),
+    /Refused destructive memory shrink/
+  );
+  await assert.rejects(
+    () => writeProtectedMemoryFile({ memoryFile: memFileA, content: "\x00".repeat(500), confirmShrink: false }),
     /Refused destructive memory shrink/
   );
   const memRes = await writeProtectedMemoryFile({
@@ -744,11 +873,13 @@ test("M3/M4/M5/M8 & Edge Cases: trailing-dot URL, Teredo, empty root, chunking, 
   // Positive control for surrogate detector itself
   assert.equal(hasLoneSurrogate("\uD83D"), true);
 
-  // Access control & inbound rate limiter
+  // Access control & inbound rate limiter (including N2 fail-closed on guild/dm)
   assert.equal(checkGroupAccess({ kind: "group", groupId: "G1", allowedGroups: new Set(), allowAllGroups: false }).allowed, false);
   assert.equal(checkGroupAccess({ kind: "group", groupId: "G1", allowedGroups: new Set(), allowAllGroups: true }).allowed, true);
   assert.equal(checkGroupAccess({ kind: "group", groupId: "G1", allowedGroups: new Set(["G1"]) }).allowed, true);
   assert.equal(checkGroupAccess({ kind: "c2c", senderId: "BAD", blockedOpenIds: new Set(["BAD"]) }).allowed, false);
+  assert.equal(checkGroupAccess({ kind: "guild", groupId: "G1", allowAllGroups: true }).reason, "unsupported_chat_kind");
+  assert.equal(checkGroupAccess({ kind: "dm", senderId: "U1", allowAllGroups: true }).reason, "unsupported_chat_kind");
 
   const rl = createInboundRateLimiter({ minIntervalMs: 15_000, maxPerHour: 2 });
   const t0 = 1_700_000_000_000;
@@ -775,4 +906,25 @@ test("M3/M4/M5/M8 & Edge Cases: trailing-dot URL, Teredo, empty root, chunking, 
   assert.equal(parseMemoryWritePolicy("invalid"), "owner");
   assert.equal(parseDotEnvText('export A="1"\nB=2 # comment').B, "2");
   assert.equal(detectImageExtByMagic(Buffer.from("hello world 1234")), null);
+
+  // Audit R4 m2 & R5 m2: validateMcpHttpRequest must reject malformed IPv6 Host trailing chars & non-http(s) Origin
+  const hosts = buildAllowedMcpHosts("127.0.0.1");
+  assert.equal(
+    validateMcpHttpRequest({ headers: { host: "[::1]attacker.example:18791", authorization: "Bearer tok" } }, { allowedHosts: hosts, authToken: "tok" }).ok,
+    false
+  );
+  assert.equal(
+    validateMcpHttpRequest(
+      { headers: { host: "127.0.0.1:18791", origin: "evil://127.0.0.1", authorization: "Bearer tok" } },
+      { allowedHosts: hosts, authToken: "tok" }
+    ).ok,
+    false
+  );
+  assert.equal(
+    validateMcpHttpRequest(
+      { headers: { host: "[::1]:18791", origin: "http://127.0.0.1:18791", authorization: "Bearer tok" } },
+      { allowedHosts: hosts, authToken: "tok" }
+    ).ok,
+    true
+  );
 });

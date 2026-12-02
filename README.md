@@ -30,19 +30,22 @@
   - `qq_send_text`：UTF-16 代理对安全切分（不劈断 emoji），超段截断时在末段追加截断提示并在返回值中显式报告 `truncated` 与 `dropped_chunks`。
   - `web_fetch`：逐跳 DNS 解析 + 完整 IPv4/IPv6 私网拦截 + 直连 `--resolve` 钉死 IP、`curl -q --max-filesize`、代理经 `--config -` 标准输入传递（不进 `ps`）、日志自动脱敏 URL 查询参数。
 - **Fail-Closed 访问控制、防提权 `/link` 与安全前置检查**
-  - `ALLOWED_GROUPS` 留空且未显式设置 `ALLOW_ALL_GROUPS=1` 时默认拒绝所有群聊；支持 `BLOCKED_OPENIDS` 与按 `(频道, 发送者)` 入站限流（默认 15s 冷却 / 20 次/小时，管理员豁免）。
-  - **`OWNER_OPENIDS` 仅直接比对原始 QQ 事件 ID**，永不信任可合并的 `person.identities`；管理员身份禁止参与 `/link` 合并。
-  - `/link` 改为**私聊生成 → 群聊消费**单向流程（群聊禁止明文发出绑定码），升级为 8 位 40-bit 高熵字符码（90 秒有效、用完即废、按发送者每小时限 5 次失败、误输格式亦被命令层拦截不落入 LLM/历史）。
-  - 启动时默认运行 Fail-Closed `SANDBOX_PREFLIGHT=1`（验证 Linux 非特权 user namespace 可用性与 `settings.json` 绝对路径 `deny` 配置）并严格校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
+  - 仅订阅并处理 QQ 群聊与 C2C 私聊事件（WebSocket `intents` 限定 `GROUP_AND_C2C`，入站层与 `checkGroupAccess` 双重 Fail-Closed 拒收频道 `guild` / `dm` 事件）。
+  - `ALLOWED_GROUPS` 留空且未显式设置 `ALLOW_ALL_GROUPS=1` 时默认拒绝所有群聊；支持 `BLOCKED_OPENIDS` 与按 `(频道, 发送者)` 入站限流（默认 15s 冷却 / 20 次/小时，管理员豁免；对直接 `@`/私聊触发消息在下载附件与写入历史之前生效，未 `@` 群附件下载另受轻量每分钟频控保护）。
+  - **`OWNER_OPENIDS` 仅直接比对原始 QQ 事件 ID**，永不信任可合并的 `person.identities`；管理员身份禁止参与 `/link` 合并；新增 `/myid` 便于首次部署获取本人原始 ID。
+  - `/link` 改为**私聊生成 → 群聊消费**单向流程（群聊禁止明文发出绑定码），升级为 8 位 40-bit 高熵字符码（90 秒有效、用完即废、按发送者每小时限 5 次失败、误输格式亦被命令层拦截不落入 LLM/历史）；若在群内误未 `@机器人` 发出或被限流，码将自动作废并向创建者私聊告警，绑定成功后亦向创建者私聊发确认。
+  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、拦截 `permissions.allow` 高危通配、校验绝对路径 `deny` 配置），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
 
 ## 安全边界说明（重要）
 
 请务必理解本桥接层的实际隔离边界，按威胁模型选择部署方式：
 
-1. **终端沙箱依赖宿主机内核支持**：`agy --sandbox` 在 Linux 上依赖非特权 user namespace；若容器/内核禁用了 user namespace，`--sandbox` 会静默退化。本桥默认启用 `SANDBOX_PREFLIGHT=1` 在 Linux 启动时检测 userns 与 `settings.json` 并 Fail-Closed，另提供 `npm run probe:sandbox` 做带阳性对照的实机探针验证。
-2. **内置文件工具与单 UID 共享 `agy` 的边界**：`agy` 的 `read_file`/`write_file`/`read_url` 由 `~/.gemini/antigravity-cli/settings.json` 的绝对路径 `permissions.deny` 管理，不受 OS 终端沙箱约束（参见 [config/agy-settings.example.json](config/agy-settings.example.json)，已包含对 `BOT_DATA_DIR`、`/run/credentials`、`~/.gemini/antigravity-cli` 等的读写拒止，并建议由 root 持有只读 `settings.json`）。在**单 OS 用户共享同一 `agy` 安装**的部署下，`SESSION_SCOPE=channel` 隔离了会话上下文、MCP 频道授权、工作区外长期记忆（`DATA_DIR/memories/`）、工作区外历史档案（`DATA_DIR/history/`）以及各自 `cwd`，但**无法在 OS 层阻止模型内置 `read_file` 越过 `cwd` 读取同级 `workspace/channels/` 下其他群的入站附件**；若存在高对抗多租户需求，请为高/低信任群部署独立容器或独立 OS 用户。
-3. **防误发护栏 vs 硬隔离**：`qq_send_image` / `qq_send_file` 对工作区内 `.turns/` 等文件的阻断属于**防误发护栏**；真正需保密的数据（`.env`、OAuth token、`BOT_DATA_DIR/history`、`BOT_DATA_DIR/memories`）已全部移出模型工作目录，并配合绝对路径 `deny`、systemd 硬化与 `LoadCredential=` 隔离。
-4. **代理模式下的 SSRF 边界**：配置 `AGY_PROXY` 时，直连 `--resolve` 钉死 IP 无法覆盖代理侧 DNS 解析，请在代理服务侧同步封禁回环/私网出口；入站附件与外部生图 URL 下载已通过自定义 `lookup` 实现原生 IP 钉死。
+1. **终端沙箱依赖宿主机内核支持**：`agy --sandbox` 在 Linux 上依赖非特权 user namespace；若容器/内核禁用了 user namespace，`--sandbox` 会静默退化。本桥默认启用 `SANDBOX_PREFLIGHT=1`（可按需拆分为 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`，外部容器隔离 userns 时优先设 `SANDBOX_PREFLIGHT_USERNS=0` 以保留 `settings.json` 审计）并 Fail-Closed；另提供 `npm run probe:sandbox` 做带真 `execve` `/proc/$PPID/environ` canary、`BOT_DATA_DIR` canary 与 `.turns/` 正向读取对照的实机探针验证。
+2. **内置文件工具与单 UID 共享 `agy` 的边界**：`agy` 的 `read_file`/`write_file`/`read_url` 由 `~/.gemini/antigravity-cli/settings.json` 的绝对路径 `permissions.deny` 管理，不受 OS 终端沙箱约束（参见 [config/agy-settings.example.json](config/agy-settings.example.json)，已包含对 `BOT_DATA_DIR`、`/run/credentials`、`~/.gemini/antigravity-cli` 等的读写拒止）。在**单 OS 用户共享同一 `agy` 安装**的部署下，`SESSION_SCOPE=channel` 隔离了会话上下文、MCP 频道授权、工作区外长期记忆（`DATA_DIR/memories/`）、工作区外历史档案（`DATA_DIR/history/`）以及各自 `cwd`，但**无法在 OS 层阻止模型内置 `read_file` 越过 `cwd` 读取同级 `workspace/channels/` 下其他频道的入站附件、表情包（`stickers/`）、生图产物（`generated/`）及进行中轮次的瞬时 `.turns/prompt-*.txt`**；若存在高对抗多租户需求，请为高/低信任群部署独立容器或独立 OS 用户。
+3. **全局串行运行器为共享资源**：虽然会话上下文按频道隔离，但单个桥进程与底层 `agy` 账号配额仍是全局串行共享资源；任意被允许群里的成员都可能占用轮次时间与配额，入站限流（`INBOUND_MIN_INTERVAL_SEC` / `INBOUND_MAX_PER_HOUR`）仅用于压低速率而非租户级配额硬隔离。
+4. **防误发护栏 vs 硬隔离**：`qq_send_image` / `qq_send_file` 对工作区内 `.turns/` 等文件的阻断属于**防误发护栏**；真正需保密的数据（`.env`、OAuth token、`BOT_DATA_DIR/history`、`BOT_DATA_DIR/memories`）已全部移出模型工作目录，并配合绝对路径 `deny`、systemd 硬化与 `LoadCredential=` 隔离。
+5. **代理模式与 IP 钉死的 SSRF 边界**：配置 `AGY_PROXY` 时，直连 `--resolve` 钉死 IP 无法覆盖代理侧 DNS 解析，请在代理服务侧同步封禁回环/私网出口；入站附件与外部生图 URL 下载通过 `src/pinned-fetch.mjs` 实现兼容 Node ≥20（`autoSelectFamily` / `{ all: true }`）的原生 `lookup` IP 钉死并逐跳重校验重定向。
+6. **Prompt 文件投递对 `agy` 行为的依赖**：本桥通过 `-p` 短指针引导模型调用 `read_file` 读取工作区内 `.turns/prompt-*.txt`（规则与 `turn_id` 置顶并在结尾重申，同时受 `MAX_PROMPT_BYTES` 预算约束），其可用性依赖目标宿主机 `agy` 在 headless `proceed-in-sandbox` 下自动放行当前工作目录内的 `read_file`；部署后请运行 `npm run probe:sandbox` 中的 `.turns/` 正向对照实机核验。
 
 ## 系统架构
 
@@ -50,25 +53,25 @@
 QQ 群 / 私聊
    │ (QQ Official Bot WebSocket，直连不走代理)
    ▼
-agy-qqofficialbot (src/bot.mjs + security.mjs + mcp-server.mjs + mcp-tools.mjs + web-fetch.mjs)
+agy-qqofficialbot (src/bot.mjs + security.mjs + storage-guards.mjs + pinned-fetch.mjs + mcp-server.mjs + mcp-tools.mjs + web-fetch.mjs)
    ├── 本地鉴权 Streamable HTTP MCP Server (http://127.0.0.1:18791/mcp, Bearer + Host/Origin, 11 tools)
    ├── 内部状态目录 (BOT_DATA_DIR, 0700, 置于模型工作区之外)
    │     ├── channel-sessions.json # 按频道独立会话 ID 与 token 计数（global 模式为 global-session.json）
+   │     ├── memories/<slug>.md    # 按频道隔离的长期记忆（含 .bak，仅能经 mw 写入，global 模式为 global.md）
    │     ├── history/*.txt         # 分频道归档（自动 5 MiB 轮转，模型不可直接读文件）
    │     ├── mcp-auth.token        # 自动生成的 0600 MCP Bearer 令牌
    │     ├── qqbot-session.json    # QQ 网关断点续传状态
    │     ├── people.json           # 人物显示身份映射
    │     ├── ref-index.json        # 同频道引用消息双键索引 (最近 2000 条)
-   │     ├── stickers.json         # 表情包元数据
+   │     ├── stickers-<slug>.json  # 按频道隔离的表情包元数据（global 模式为 stickers.json）
    │     ├── recent-history.json   # 防抖落盘的近期消息缓存
    │     └── system-prompt.txt     # 系统提示词
    ├── 沙箱工作目录 (BOT_WORKSPACE_DIR, 0700)
-   │     ├── channels/<chat_slug>/ # SESSION_SCOPE=channel 时每频道独立工作区
-   │     │     ├── memory.md(.bak) # 本频道长期记忆（mw 需 turn_id + 防误清空保护）
-   │     │     ├── inbox/          # 本频道入站附件（SSRF 校验 + 保护未消费/近期引用文件）
-   │     │     ├── generated/      # 本频道生成图片
-   │     │     └── .turns/         # 0600 临时本轮指令文件（用完即删，不走 argv）
-   │     └── stickers/             # 共享表情包库（魔数校验 + SHA-256 去重）
+   │     └── channels/<chat_slug>/ # SESSION_SCOPE=channel 时每频道独立工作区
+   │           ├── inbox/          # 本频道入站附件（SSRF 校验 + Node >=20 原生 IP 钉死）
+   │           ├── stickers/       # 本频道表情包库（魔数校验 + SHA-256 去重；global 模式在 workspace/stickers/）
+   │           ├── generated/      # 本频道生成图片
+   │           └── .turns/         # 0600 临时本轮指令文件（用完即删，不走 argv）
    └── spawn agy --output-format json --sandbox --disable-slash-commands -p <短指针>
          ├── 最小白名单子进程环境变量 + 独立进程组超时清理
          └── 沙箱配置: ~/.gemini/antigravity-cli/settings.json（绝对路径 deny）
@@ -92,12 +95,21 @@ npm ci
 
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env：填写 QQBOT_APP_ID、QQBOT_APP_SECRET、OWNER_OPENIDS，
-# 并配置 ALLOWED_GROUPS（或显式设置 ALLOW_ALL_GROUPS=1）。
+# 编辑 .env：填写 QQBOT_APP_ID、QQBOT_APP_SECRET（首次部署可先留空 OWNER_OPENIDS 与 ALLOWED_GROUPS，
+# 启动后按下方“首次获取 ID 流程”填入）。
 
 mkdir -p data workspace && chmod 700 data workspace
 cp config/system-prompt.example.txt data/system-prompt.txt
 ```
+
+**首次部署获取 `OWNER_OPENIDS` 与 `ALLOWED_GROUPS` 流程：**
+1. 先保持 `ALLOWED_GROUPS` 留空启动服务，在**私聊**中向机器人发送 `/myid`，获取你的私聊 `user_openid`。
+2. 在目标群聊中发一条消息，从服务日志 `[ACCESS_DENY] kind=group group=<GROUP_OPENID> ...` 复制完整 `group_openid` 填入 `.env` 的 `ALLOWED_GROUPS` 并重启。
+3. 重启后在目标群聊发送 `@机器人 /myid`，获取你在此群的 `member_openid`（如与私聊 `user_openid` 不同，可用逗号分隔一并填入 `OWNER_OPENIDS`）。
+
+**从 `v1.0.x` 升级指引：**
+- **必须重新注册本地 MCP 服务**：`v1.1+` 默认启用 `Authorization: Bearer` 鉴权（自动生成 `data/mcp-auth.token`），旧 `agy` MCP 注册不带令牌会被拒并返回 `401`（服务端会打印 `[MCP AUTH 401]` 重注册提示）。请执行 `MCP_TOKEN_FILE=./data/mcp-auth.token bash config/mcp-register.example.sh`。
+- **旧记忆与表情包处理**：`v1.1+` 默认切换为 `SESSION_SCOPE=channel`；启动时若检测到旧 `workspace/memory.md`，会自动将其安全移出模型可读工作区至 `data/memories/legacy-workspace-memory.md` 并打印指引（按需拆分复制到对应 `data/memories/<slug>.md`，或显式设 `SESSION_SCOPE=global`）；若希望继续共用旧表情包库，可设置 `STICKERS_SCOPE=global`。
 
 ### 3. 配置 `agy` 沙箱与鉴权 MCP
 
@@ -137,9 +149,10 @@ npm start
 | :--- | :--- | :--- |
 | `/status` | 全员 / 管理员详版 | 普通用户仅看简要在线状态；`OWNER_OPENIDS` 查看模型、队列积压、token 与当前会话 ID |
 | `/whoami` | 全员 | 查看当前显示身份编号 `p_XX` 与关联渠道数 |
+| `/myid` | 全员 | 仅向发送者本人返回自己的原始 `member_openid`/`user_openid`/`union_openid` 与当前群 `group_openid`（便于首次配置） |
 | `/nick <称呼>` | 全员 | 设置清洗后的自定义称呼（最长 24 字符，过滤换行与控制字符） |
 | `/link`（仅私聊） | 非管理员 | 在私聊生成 8 位 40-bit 一次性跨群绑定码（90 秒有效、用完即废、不发往群聊） |
-| `/link <8位码>`（仅群聊） | 非管理员 | 在目标群内消费私聊获取的绑定码（每小时限 5 次失败；管理员禁止合并） |
+| `/link <8位码>`（仅群聊） | 非管理员 | 在目标群内**务必先 `@机器人` 再发送**以消费绑定码（未 `@` 发出或被限流将自动作废并私聊告警；成功后私聊确认；每小时限 5 次失败；管理员禁止合并） |
 | `/reset` / `/new` | `OWNER_OPENIDS` | 重置当前频道会话（`channel` 模式下 `/reset all` 重置全部频道；保留 `memory.md`） |
 
 ## 许可证

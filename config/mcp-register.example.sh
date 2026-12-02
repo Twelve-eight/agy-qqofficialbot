@@ -2,6 +2,8 @@
 # Register the local agy-qqofficialbot Streamable HTTP MCP server with Antigravity CLI (`agy`).
 # Run this as the same OS user that runs agy-qqofficialbot (e.g. qqbot).
 # Note: in `agy` 1.5.x, flags (--type, --header) MUST appear BEFORE the server <name>.
+# Security note: `--header` briefly places the Bearer token in local process argv (`ps`) during this one-time registration;
+# once saved, the token lives under ~/.gemini/antigravity-cli (covered by settings.json deny rules).
 
 set -euo pipefail
 
@@ -15,8 +17,14 @@ if [[ -z "$TOKEN" && -f "$MCP_TOKEN_FILE" ]]; then
   TOKEN="$(tr -d '\r\n' < "$MCP_TOKEN_FILE")"
 fi
 
-HOST_FOR_URL="$MCP_HOST"
-if [[ "$HOST_FOR_URL" == *:* && "$HOST_FOR_URL" != \[*\] ]]; then
+HOST_FOR_URL="${MCP_HOST#\[}"
+HOST_FOR_URL="${HOST_FOR_URL%\]}"
+if [[ "$HOST_FOR_URL" == "0.0.0.0" ]]; then
+  HOST_FOR_URL="127.0.0.1"
+elif [[ "$HOST_FOR_URL" == "::" ]]; then
+  HOST_FOR_URL="::1"
+fi
+if [[ "$HOST_FOR_URL" == *:* ]]; then
   HOST_FOR_URL="[${HOST_FOR_URL}]"
 fi
 

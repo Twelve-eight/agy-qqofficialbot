@@ -23,6 +23,7 @@ function check(label, ok, detail = "") {
 for (const rel of [
   "src/security.mjs",
   "src/storage-guards.mjs",
+  "src/pinned-fetch.mjs",
   "src/mcp-server.mjs",
   "src/mcp-tools.mjs",
   "src/web-fetch.mjs",
@@ -30,6 +31,7 @@ for (const rel of [
   "scripts/smoke-check.mjs",
   "scripts/sandbox-probe.mjs",
   "tests/security-behavior.test.mjs",
+  "tests/bot-integration.test.mjs",
 ]) {
   const syn = spawnSync(process.execPath, ["--check", path.join(ROOT, rel)], { encoding: "utf8" });
   check(`node --check ${rel}`, syn.status === 0, (syn.stderr || "").trim());
@@ -74,6 +76,7 @@ for (const rel of [
   "src/bot.mjs",
   "src/security.mjs",
   "src/storage-guards.mjs",
+  "src/pinned-fetch.mjs",
   "src/mcp-server.mjs",
   "src/mcp-tools.mjs",
   "src/web-fetch.mjs",
@@ -84,6 +87,7 @@ for (const rel of [
   "scripts/smoke-check.mjs",
   "scripts/sandbox-probe.mjs",
   "tests/security-behavior.test.mjs",
+  "tests/bot-integration.test.mjs",
 ]) {
   check(`file exists: ${rel}`, fs.existsSync(path.join(ROOT, rel)));
 }
@@ -111,9 +115,15 @@ check(
   mcpRegText.includes("mcp add --type http") && !mcpRegText.includes("--transport")
 );
 
-// 5. Issue #1890 guard: never pass --agent to agy
+// 5. Issue #1890 guard: never pass --agent to agy + systemd exit code alignment
 const botSrc = fs.readFileSync(path.join(ROOT, "src", "bot.mjs"), "utf8");
 check("No --agent flag in src/bot.mjs", !/["'`]--agent["'`]/.test(botSrc));
+check(
+  "uncaughtException exit code avoids RestartPreventExitStatus=1 2",
+  botSrc.includes("RUNTIME_CRASH: 3") &&
+    botSrc.includes("process.exit(EXIT_CODES.RUNTIME_CRASH)") &&
+    serviceText.includes("RestartPreventExitStatus=1 2")
+);
 
 // 6. Cross-platform path containment check (works identically on Linux & Windows)
 check(

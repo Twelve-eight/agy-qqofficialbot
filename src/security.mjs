@@ -347,7 +347,8 @@ export function assertSafePublicUrl(rawUrl, { httpsOnly = false } = {}) {
 
 /**
  * Validate URL syntactically and resolve DNS records (all A/AAAA), rejecting any private/loopback IP.
- * Returns { url, host, port, pinnedIp, family } with canonicalized URL matching `host` for IP pinning.
+ * Returns { url, host, port, pinnedIp, family, records } so Node >=20 autoSelectFamily can safely
+ * fall back across all pre-validated addresses (fixes M5).
  */
 export async function resolveAndValidatePublicUrl(rawUrl, { httpsOnly = false, lookup = dns.lookup } = {}) {
   const safeUrl = assertSafePublicUrl(rawUrl, { httpsOnly });
@@ -360,7 +361,8 @@ export async function resolveAndValidatePublicUrl(rawUrl, { httpsOnly = false, l
     if (isPrivateIp(host)) {
       throw new Error(`Blocked private/loopback IP: ${host}`);
     }
-    return { url: safeUrl, host, port, pinnedIp: host, family: ipVer };
+    const single = [{ address: host, family: ipVer }];
+    return { url: safeUrl, host, port, pinnedIp: host, family: ipVer, records: single };
   }
 
   let records;
@@ -372,15 +374,24 @@ export async function resolveAndValidatePublicUrl(rawUrl, { httpsOnly = false, l
   if (!Array.isArray(records) || records.length === 0) {
     throw new Error(`DNS lookup returned no addresses for ${host}`);
   }
+  const normalizedRecords = [];
   for (const rec of records) {
     const addr = String(rec?.address || "").trim();
     if (!addr || isPrivateIp(addr)) {
       throw new Error(`Blocked DNS resolution to private/loopback IP (${host} -> ${addr || "unknown"})`);
     }
+    const fam = net.isIP(addr) || rec?.family || 4;
+    normalizedRecords.push({ address: addr, family: fam });
   }
-  const first = records[0];
-  const fam = first.family || net.isIP(first.address) || 4;
-  return { url: safeUrl, host, port, pinnedIp: first.address, family: fam };
+  const first = normalizedRecords[0];
+  return {
+    url: safeUrl,
+    host,
+    port,
+    pinnedIp: first.address,
+    family: first.family,
+    records: normalizedRecords,
+  };
 }
 
 /**
@@ -587,9 +598,11 @@ export function validateMcpHttpRequest(req, { allowedHosts, authToken = "" } = {
   if (!hostHdr) {
     return { ok: false, code: 403, msg: "Missing Host header" };
   }
-  const bareHost = hostHdr.startsWith("[")
-    ? hostHdr.slice(0, hostHdr.indexOf("]") + 1).toLowerCase()
-    : hostHdr.split(":")[0].toLowerCase();
+  const hostMatch = hostHdr.match(/^(\[[^\]]+\]|[^:\s/\\]+)(?::\d+)?$/);
+  if (!hostMatch) {
+    return { ok: false, code: 403, msg: "Forbidden host" };
+  }
+  const bareHost = hostMatch[1].toLowerCase();
   if (!allowedHosts || !allowedHosts.has(bareHost)) {
     return { ok: false, code: 403, msg: "Forbidden host" };
   }
@@ -598,6 +611,9 @@ export function validateMcpHttpRequest(req, { allowedHosts, authToken = "" } = {
   if (origin !== undefined) {
     try {
       const o = new URL(String(origin));
+      if (o.protocol !== "http:" && o.protocol !== "https:") {
+        return { ok: false, code: 403, msg: "Forbidden origin" };
+      }
       const oh = o.hostname.toLowerCase();
       if (!allowedHosts.has(oh) && !allowedHosts.has(`[${oh}]`)) {
         return { ok: false, code: 403, msg: "Forbidden origin" };
@@ -610,11 +626,11 @@ export function validateMcpHttpRequest(req, { allowedHosts, authToken = "" } = {
   if (authToken) {
     const auth = String(req?.headers?.authorization || "");
     if (!auth.startsWith("Bearer ")) {
-      return { ok: false, code: 401, msg: "Unauthorized" };
+      return { ok: false, code: 401, msg: "Unauthorized", reason: "missing_bearer" };
     }
     const provided = auth.slice(7);
     if (!timingSafeTokenEqual(provided, authToken)) {
-      return { ok: false, code: 401, msg: "Unauthorized" };
+      return { ok: false, code: 401, msg: "Unauthorized", reason: "invalid_bearer" };
     }
   }
   return { ok: true };
@@ -736,24 +752,30 @@ export function isOwnerPerson(person, ownerOpenIds) {
 }
 
 /**
- * Enforce group allowlist (fail-closed unless ALLOWED_GROUPS contains groupId or ALLOW_ALL_GROUPS=1)
- * and user blocklist.
+ * Enforce supported chat kinds ("group" | "c2c"), group allowlist (fail-closed unless
+ * ALLOWED_GROUPS contains groupId or ALLOW_ALL_GROUPS=1), and user blocklist.
  */
 export function checkGroupAccess({
   kind,
   groupId = "",
   senderId = "",
   unionOpenId = "",
+  extraSenderIds = [],
   allowedGroups = new Set(),
   allowAllGroups = false,
   blockedOpenIds = new Set(),
 }) {
-  const cleanSender = String(senderId || "").trim();
-  const cleanUnion = String(unionOpenId || "").trim();
-  if ((cleanSender && blockedOpenIds.has(cleanSender)) || (cleanUnion && blockedOpenIds.has(cleanUnion))) {
-    return { allowed: false, reason: "sender_blocked" };
+  if (kind !== "group" && kind !== "c2c") {
+    return { allowed: false, reason: "unsupported_chat_kind" };
   }
-  if (kind !== "group") {
+  const idCandidates = [senderId, unionOpenId, ...(Array.isArray(extraSenderIds) ? extraSenderIds : [])];
+  for (const candidate of idCandidates) {
+    const clean = typeof candidate === "string" ? candidate.trim() : "";
+    if (clean && blockedOpenIds.has(clean)) {
+      return { allowed: false, reason: "sender_blocked" };
+    }
+  }
+  if (kind === "c2c") {
     return { allowed: true, reason: "ok" };
   }
   const cleanGroup = String(groupId || "").trim();
@@ -851,8 +873,22 @@ export function createLinkCodeManager({ ttlMs = 90_000, maxFailsPerHour = 5 } = 
     return out;
   }
 
+  function textContainsActiveCode(upperText, code) {
+    if (!upperText || !code) return false;
+    let idx = upperText.indexOf(code);
+    while (idx >= 0) {
+      const prev = idx > 0 ? upperText[idx - 1] : "";
+      const next = idx + code.length < upperText.length ? upperText[idx + code.length] : "";
+      const prevIsCodeChar = prev && /[0-9A-Z]/.test(prev);
+      const nextIsCodeChar = next && /[0-9A-Z]/.test(next);
+      if (!prevIsCodeChar && !nextIsCodeChar) return true;
+      idx = upperText.indexOf(code, idx + 1);
+    }
+    return false;
+  }
+
   return {
-    create({ pid, sourceChatKey, kind, senderId, isOwner, now = Date.now() }) {
+    create({ pid, sourceChatKey, kind, senderId, creatorReplyTarget = null, isOwner, now = Date.now() }) {
       prune(now);
       if (kind !== "c2c") {
         return {
@@ -878,12 +914,25 @@ export function createLinkCodeManager({ ttlMs = 90_000, maxFailsPerHour = 5 } = 
         pid,
         sourceChatKey,
         creatorSenderId: senderId || "",
+        creatorReplyTarget: creatorReplyTarget ? { ...creatorReplyTarget } : null,
+        pendingExposedByMessageId: "",
+        pendingExposedBySenderId: "",
         expiresAt: now + ttlMs,
       });
       return { ok: true, code, expiresInSec: Math.round(ttlMs / 1000) };
     },
 
-    consume({ rawCode, currentPid, currentChatKey, kind, senderId, currentIsOwner, creatorIsOwnerFn, now = Date.now() }) {
+    consume({
+      rawCode,
+      currentPid,
+      currentChatKey,
+      kind,
+      senderId,
+      messageId = "",
+      currentIsOwner,
+      creatorIsOwnerFn,
+      now = Date.now(),
+    }) {
       prune(now);
       const senderKey = `${kind}:${senderId || currentPid}`;
       if (isSenderLockedOut(senderKey, now)) {
@@ -923,6 +972,29 @@ export function createLinkCodeManager({ ttlMs = 90_000, maxFailsPerHour = 5 } = 
           reason: "绑定码无效或已过期（有效期 90 秒，请先在私聊重新发送 /link 获取）。",
         };
       }
+      // If this code was seen in an unmentioned group message awaiting potential @-upgrade (fixes M4 race + hijack),
+      // ONLY the exact same (messageId, senderId) upgrade may consume it; any other attempt immediately revokes it.
+      if (entry.pendingExposedByMessageId) {
+        const sameUpgrade =
+          Boolean(messageId) &&
+          messageId === entry.pendingExposedByMessageId &&
+          (!entry.pendingExposedBySenderId || senderId === entry.pendingExposedBySenderId);
+        if (!sameUpgrade) {
+          codes.delete(normalized);
+          recordFail(senderKey, now);
+          return {
+            ok: false,
+            code: "revoked_exposed",
+            reason: "该绑定码因在群聊中未 @机器人 泄露而作废，请重新私聊发送 /link 获取新码。",
+            revokedEntry: {
+              pid: entry.pid,
+              creatorSenderId: entry.creatorSenderId,
+              creatorReplyTarget: entry.creatorReplyTarget,
+              creatorChatKey: entry.sourceChatKey,
+            },
+          };
+        }
+      }
       if (typeof creatorIsOwnerFn === "function" && creatorIsOwnerFn(entry.pid)) {
         codes.delete(normalized);
         return { ok: false, code: "owner_disallowed", reason: "该绑定码关联管理员身份，已拒绝合并并作废。" };
@@ -932,8 +1004,70 @@ export function createLinkCodeManager({ ttlMs = 90_000, maxFailsPerHour = 5 } = 
         ok: true,
         targetPid: entry.pid,
         sourcePid: currentPid,
+        creatorSenderId: entry.creatorSenderId,
+        creatorReplyTarget: entry.creatorReplyTarget,
+        creatorChatKey: entry.sourceChatKey,
         already: entry.pid === currentPid,
       };
+    },
+
+    findAnyInText(rawText, now = Date.now()) {
+      prune(now);
+      if (codes.size === 0) return [];
+      const upper = String(rawText || "").toUpperCase();
+      if (!upper) return [];
+      const found = [];
+      for (const [code, entry] of codes) {
+        if (textContainsActiveCode(upper, code)) {
+          found.push({
+            code,
+            pid: entry.pid,
+            creatorSenderId: entry.creatorSenderId,
+            creatorReplyTarget: entry.creatorReplyTarget,
+            creatorChatKey: entry.sourceChatKey,
+          });
+        }
+      }
+      return found;
+    },
+
+    markPendingExposure(rawCode, { messageId = "", senderId = "" } = {}, now = Date.now()) {
+      prune(now);
+      const normalized = String(rawCode || "").trim().toUpperCase();
+      const entry = codes.get(normalized);
+      if (!entry) return false;
+      if (!entry.pendingExposedByMessageId) {
+        entry.pendingExposedByMessageId = String(messageId || "");
+        entry.pendingExposedBySenderId = String(senderId || "");
+      }
+      return true;
+    },
+
+    revoke(rawCode, now = Date.now()) {
+      prune(now);
+      const normalized = String(rawCode || "").trim().toUpperCase();
+      if (!LINK_CODE_FORMAT_RE.test(normalized)) return null;
+      const entry = codes.get(normalized);
+      if (!entry) return null;
+      codes.delete(normalized);
+      return {
+        revoked: true,
+        code: normalized,
+        pid: entry.pid,
+        creatorSenderId: entry.creatorSenderId,
+        creatorReplyTarget: entry.creatorReplyTarget,
+        creatorChatKey: entry.sourceChatKey,
+      };
+    },
+
+    revokeAnyInText(rawText, now = Date.now()) {
+      const matches = this.findAnyInText(rawText, now);
+      const revoked = [];
+      for (const m of matches) {
+        const res = this.revoke(m.code, now);
+        if (res) revoked.push(res);
+      }
+      return revoked;
     },
 
     prune,
@@ -946,12 +1080,84 @@ function normalizeAuditPath(p, homeDir = os.homedir(), platform = process.platfo
   if (!s) return "";
   if (s === "~") s = homeDir;
   else if (s.startsWith("~/") || s.startsWith("~\\")) s = path.join(homeDir, s.slice(2));
-  s = s.replace(/\\/g, "/").replace(/\/+$/, "");
+  const rawSlash = s.replace(/\\/g, "/");
+  // Strip trailing glob wildcards (`/*`, `/**`) for prefix comparisons while preserving root `/`
+  s = rawSlash.replace(/\/\*+$/, "");
+  if (s === "" && rawSlash.startsWith("/")) {
+    return "/";
+  }
+  // Resolve `.` / `..` / `//` segments so path traversal cannot bypass protectedTargets or root checks (fixes Goldfish R4 M3)
+  if (/^[a-zA-Z]:/.test(s)) {
+    const drive = s.slice(0, 2);
+    const rest = s.slice(2) || "/";
+    const normRest = path.posix.normalize(rest.startsWith("/") ? rest : `/${rest}`);
+    s = `${drive}${normRest}`;
+  } else {
+    s = path.posix.normalize(s);
+  }
+  if (s === "/") return "/";
+  s = s.replace(/\/+$/, "");
+  if (!s && rawSlash.startsWith("/")) {
+    return "/";
+  }
   return platform === "win32" ? s.toLowerCase() : s;
 }
 
+function auditPathCovers(rulePath, targetPath) {
+  if (!rulePath || !targetPath) return false;
+  if (rulePath === "/") return targetPath.startsWith("/");
+  return targetPath === rulePath || targetPath.startsWith(rulePath + "/");
+}
+
+function auditPathsOverlap(a, b) {
+  return auditPathCovers(a, b) || auditPathCovers(b, a);
+}
+
+const SAFE_TOOL_PERMISSIONS = new Set(["proceed-in-sandbox", "request-review", "strict"]);
+const EXEC_TOOLS = new Set(["run_command", "command", "terminal", "bash", "shell", "sh", "exec"]);
+const FILE_TOOLS = new Set(["read_file", "write_file", "edit_file"]);
+const RESTRICTED_BARE_TOOLS = new Set([...EXEC_TOOLS, ...FILE_TOOLS, "read_url", "mcp"]);
+const DANGEROUS_SHELL_BINARIES = new Set([
+  "bash",
+  "sh",
+  "zsh",
+  "dash",
+  "ksh",
+  "csh",
+  "fish",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "pwsh",
+  "python",
+  "python3",
+  "node",
+  "perl",
+  "ruby",
+  "php",
+  "awk",
+  "env",
+  "xargs",
+  "find",
+  "sudo",
+  "su",
+]);
+
+const DANGEROUS_VERSIONED_CMD_RE =
+  /^(?:python\d*(?:\.\d+)*|pypy\d*|perl\d*(?:\.\d+)*|ruby\d*(?:\.\d+)*|php\d*(?:\.\d+)*|node(?:js)?\d*|deno|bun|lua\d*(?:\.\d+)*|tclsh\d*|wish\d*|busybox|toybox|nc|ncat|netcat|socat|curl|wget|ssh|scp|sftp|rsync|chmod|chown|ln|mount|umount|nsenter|unshare|chroot|pkexec|doas)$/;
+const SHELL_META_RE = /[;&|`$<>()\r\n]/;
+const GLOB_META_RE = /[*?[\]{}]/;
+
+function isWildcardOrRootArg(arg) {
+  const a = String(arg || "").trim().replace(/\\/g, "/");
+  if (!a || GLOB_META_RE.test(a)) return true;
+  if (a === ".*" || a === "/" || a === "~") return true;
+  if (/^[a-zA-Z]:\/?$/.test(a)) return true;
+  return false;
+}
+
 /**
- * Fail-closed audit of ~/.gemini/antigravity-cli/settings.json (fixes S2 & M10).
+ * Fail-closed audit of ~/.gemini/antigravity-cli/settings.json (fixes S2, M10, N3 & Goldfish M3).
  */
 export function auditAgySettingsObject(
   settings,
@@ -974,10 +1180,101 @@ export function auditAgySettingsObject(
   if (settings.enableTerminalSandbox !== true) {
     errors.push("agy settings.json must explicitly set enableTerminalSandbox=true.");
   }
-  const tp = String(settings.toolPermission || "").toLowerCase();
-  if (tp === "turbo") {
-    errors.push('agy settings.json has toolPermission="turbo" (bypasses sandbox & confirmation).');
+  const tp = String(settings.toolPermission || "").trim().toLowerCase();
+  if (!tp || !SAFE_TOOL_PERMISSIONS.has(tp)) {
+    errors.push(
+      `agy settings.json toolPermission="${settings.toolPermission ?? ""}" is not allowed (must be one of: proceed-in-sandbox, request-review, strict).`
+    );
   }
+
+  const protectedTargets = [dataDir, envFile, oauthTokenPath, agyCliHome, platform === "linux" ? credentialsDir : ""]
+    .map((p) => normalizeAuditPath(p, homeDir, platform))
+    .filter(Boolean);
+
+  const allow = Array.isArray(settings.permissions?.allow) ? settings.permissions.allow.map(String) : [];
+  for (const rawRule of allow) {
+    const rule = rawRule.trim();
+    if (!rule) continue;
+    const parenIdx = rule.indexOf("(");
+    if (parenIdx === -1) {
+      if (rule.includes("*") || RESTRICTED_BARE_TOOLS.has(rule.toLowerCase())) {
+        errors.push(`Dangerous unrestricted rule "${rule}" in permissions.allow is not permitted.`);
+      }
+      continue;
+    }
+    if (!rule.endsWith(")")) {
+      errors.push(`Malformed rule "${rule}" in permissions.allow.`);
+      continue;
+    }
+    const tool = rule.slice(0, parenIdx).trim().toLowerCase();
+    const arg = rule.slice(parenIdx + 1, -1).trim();
+    if (!arg || arg.includes("*") || arg === ".*") {
+      errors.push(`Dangerous wildcard/unrestricted rule "${rule}" in permissions.allow is not permitted.`);
+      continue;
+    }
+    if (EXEC_TOOLS.has(tool)) {
+      if (SHELL_META_RE.test(arg)) {
+        errors.push(`Dangerous shell metacharacter rule "${rule}" in permissions.allow is not permitted.`);
+        continue;
+      }
+      const tokens = arg
+        .split(/\s+/)
+        .map((t) => t.replace(/^["']+|["']+$/g, ""))
+        .filter(Boolean);
+      let idx = 0;
+      while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+        idx += 1;
+      }
+      const rawBin = tokens[idx] || "";
+      const firstTok = rawBin
+        .replace(/^.*[\\/]/, "")
+        .replace(/\.(?:exe|cmd|bat)$/i, "")
+        .toLowerCase();
+      if (!firstTok || DANGEROUS_SHELL_BINARIES.has(firstTok) || DANGEROUS_VERSIONED_CMD_RE.test(firstTok)) {
+        errors.push(`Dangerous shell/interpreter command rule "${rule}" in permissions.allow is not permitted.`);
+      }
+      continue;
+    }
+    if (FILE_TOOLS.has(tool)) {
+      const expandedRaw =
+        arg === "~" ? homeDir : arg.startsWith("~/") || arg.startsWith("~\\") ? path.join(homeDir, arg.slice(2)) : arg;
+      const rawIsAbs = expandedRaw.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(expandedRaw);
+      const normArg = normalizeAuditPath(arg, homeDir, platform);
+      if (isWildcardOrRootArg(arg) || isWildcardOrRootArg(normArg) || !normArg || normArg === "/") {
+        errors.push(`Dangerous wildcard/root file rule "${rule}" in permissions.allow is not permitted.`);
+        continue;
+      }
+      if (!rawIsAbs) {
+        errors.push(`Non-absolute file rule "${rule}" in permissions.allow is not permitted.`);
+        continue;
+      }
+      for (const prot of protectedTargets) {
+        if (auditPathsOverlap(normArg, prot)) {
+          errors.push(`permissions.allow rule "${rule}" overlaps protected sensitive path (${prot}).`);
+          break;
+        }
+      }
+      continue;
+    }
+    if (tool === "read_url") {
+      const isHttpUrl = /^https?:\/\//i.test(arg);
+      // Reject any non-http(s) URI scheme (including single-slash `file:/etc/passwd`, `data:`, `gopher:`),
+      // while still allowing bare `host:port` patterns to be evaluated by assertSafePublicUrl (fixes Goldfish R5 M2)
+      if (!isHttpUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:[/?#]|$))/.test(arg)) {
+        errors.push(`Dangerous non-http(s) read_url rule "${rule}" in permissions.allow is not permitted.`);
+        continue;
+      }
+      const candidateUrl = isHttpUrl ? arg : `https://${arg}`;
+      try {
+        assertSafePublicUrl(candidateUrl, { httpsOnly: false });
+      } catch (err) {
+        errors.push(
+          `Dangerous local/private/invalid read_url rule "${rule}" in permissions.allow is not permitted (${err?.message || "unsafe target"}).`
+        );
+      }
+    }
+  }
+
   const deny = Array.isArray(settings.permissions?.deny) ? settings.permissions.deny.map(String) : [];
   for (const rule of deny) {
     const m = rule.match(/^(read_file|write_file)\((.+)\)$/);
@@ -997,7 +1294,7 @@ export function auditAgySettingsObject(
       const m = r.match(new RegExp(`^${action}\\((.+)\\)$`));
       if (!m) return false;
       const rulePath = normalizeAuditPath(m[1], homeDir, platform);
-      return rulePath && (normTarget === rulePath || normTarget.startsWith(rulePath + "/"));
+      return auditPathCovers(rulePath, normTarget);
     });
   };
 
@@ -1008,10 +1305,12 @@ export function auditAgySettingsObject(
     errors.push(`agy settings.json permissions.deny must include read_file covering OAuth token (${oauthTokenPath}).`);
   }
   if (envFile && !hasActionCovering("read_file", envFile)) {
-    warnings.push(`agy settings.json permissions.deny does not cover ENV_FILE (${envFile}).`);
+    errors.push(`agy settings.json permissions.deny must include read_file covering ENV_FILE (${envFile}).`);
   }
   if (agyCliHome && !hasActionCovering("write_file", agyCliHome)) {
-    warnings.push(`agy settings.json permissions.deny should include write_file covering ${agyCliHome} (prevents self-editing settings.json/MCP config).`);
+    errors.push(
+      `agy settings.json permissions.deny must include write_file covering ${agyCliHome} (prevents self-editing settings.json/MCP config).`
+    );
   }
   if (platform === "linux" && credentialsDir && !hasActionCovering("read_file", credentialsDir)) {
     warnings.push(`agy settings.json permissions.deny should include read_file(${credentialsDir}) when using systemd LoadCredential.`);

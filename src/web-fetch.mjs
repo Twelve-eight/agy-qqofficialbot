@@ -10,6 +10,7 @@ import {
 const WEB_FETCH_MAX_BYTES = 3 * 1024 * 1024;
 const WEB_FETCH_MAX_REDIRECTS = 5;
 const WEB_FETCH_TIMEOUT_SEC = 18;
+const WEB_FETCH_TOTAL_TIMEOUT_SEC = 30;
 const WEB_FETCH_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -102,8 +103,10 @@ export function extractReadableTextFromHtml(html) {
 export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAllow = [] } = {}) {
   const curlProxyConfig = proxy ? buildCurlProxyConfig(proxy) : "";
 
-  function curlFetchRawOnce(url, { accept = "*/*", extraHeaders = [], resolveEntry = "" } = {}) {
+  function curlFetchRawOnce(url, { accept = "*/*", extraHeaders = [], resolveEntry = "", maxTimeSec = WEB_FETCH_TIMEOUT_SEC } = {}) {
     return new Promise((resolve, reject) => {
+      const hopMaxSec = Math.max(1, Math.min(WEB_FETCH_TIMEOUT_SEC, Math.ceil(Number(maxTimeSec) || WEB_FETCH_TIMEOUT_SEC)));
+      const connectTimeoutSec = Math.min(8, hopMaxSec);
       const metaMarker = "\n__WF_META_8f3a__";
       // `-q` must be first to disable ~/.curlrc (fixes minor #9)
       const args = [
@@ -112,9 +115,9 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
         "-g",
         "--compressed",
         "--connect-timeout",
-        "8",
+        String(connectTimeoutSec),
         "--max-time",
-        String(WEB_FETCH_TIMEOUT_SEC),
+        String(hopMaxSec),
         "--max-filesize",
         String(WEB_FETCH_MAX_BYTES),
         "--max-redirs",
@@ -203,15 +206,37 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
   }
 
   async function fetchUrlSafe(rawUrl, opts = {}) {
+    const totalTimeoutMs = Math.max(
+      1000,
+      Number(opts.totalTimeoutMs) || WEB_FETCH_TOTAL_TIMEOUT_SEC * 1000
+    );
+    const deadline = Date.now() + totalTimeoutMs;
     let current = await resolveAndValidatePublicUrl(rawUrl);
     for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop++) {
-      const pinnedIp = current.pinnedIp.includes(":") ? `[${current.pinnedIp}]` : current.pinnedIp;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(`web_fetch exceeded total timeout of ${Math.round(totalTimeoutMs / 1000)}s`);
+      }
+      const pinnedList = (
+        Array.isArray(current.records) && current.records.length > 0
+          ? current.records.map((r) => r.address)
+          : [current.pinnedIp]
+      ).map((ip) => (ip.includes(":") ? `[${ip}]` : ip));
       const resolveEntry =
-        !curlProxyConfig && !net.isIP(current.host) ? `${current.host}:${current.port}:${pinnedIp}` : "";
-      const res = await curlFetchRawOnce(current.url, { ...opts, resolveEntry });
+        !curlProxyConfig && !net.isIP(current.host)
+          ? `${current.host}:${current.port}:${pinnedList.join(",")}`
+          : "";
+      const res = await curlFetchRawOnce(current.url, {
+        ...opts,
+        resolveEntry,
+        maxTimeSec: Math.min(WEB_FETCH_TIMEOUT_SEC, Math.max(1, Math.ceil(remainingMs / 1000))),
+      });
       if (res.status >= 300 && res.status < 400 && res.redirectUrl) {
         if (hop === WEB_FETCH_MAX_REDIRECTS) {
           throw new Error(`Too many redirects (>${WEB_FETCH_MAX_REDIRECTS})`);
+        }
+        if (deadline - Date.now() <= 0) {
+          throw new Error(`web_fetch exceeded total timeout of ${Math.round(totalTimeoutMs / 1000)}s`);
         }
         const nextUrl = new URL(res.redirectUrl, current.url).toString();
         current = await resolveAndValidatePublicUrl(nextUrl);

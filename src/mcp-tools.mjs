@@ -8,7 +8,6 @@ import {
 } from "./security.mjs";
 
 export function buildMcpToolsSchema({
-  workspaceDir,
   inboxDir,
   stickersDir,
   generatedDir,
@@ -16,11 +15,13 @@ export function buildMcpToolsSchema({
   imageApiModel,
   allowedImageSizes,
   sessionScope,
+  allowBrainImages = false,
 }) {
   const memDesc =
     sessionScope === "channel"
-      ? `Replace this channel's long-term memory file (max ${memoryMaxChars} chars). Requires active non-digest turn_id. Automatically creates a .bak backup and guards against accidental >50% truncation unless confirm_shrink=true.`
-      : `Replace long-term memory file (${path.join(workspaceDir, "memory.md")}, max ${memoryMaxChars} chars). Requires active non-digest turn_id. Automatically creates a .bak backup and guards against accidental >50% truncation unless confirm_shrink=true.`;
+      ? `Replace this channel's bridge-managed long-term memory stored outside the workspace (max ${memoryMaxChars} chars). Requires active non-digest turn_id. Automatically creates a .bak backup and guards against accidental >50% truncation unless confirm_shrink=true.`
+      : `Replace the bridge-managed global long-term memory stored outside the workspace (max ${memoryMaxChars} chars). Requires active non-digest turn_id. Automatically creates a .bak backup and guards against accidental >50% truncation unless confirm_shrink=true.`;
+  const brainHint = allowBrainImages ? " (or antigravity-cli/brain when enabled)" : "";
 
   return [
     {
@@ -48,7 +49,7 @@ export function buildMcpToolsSchema({
     {
       name: "qq_send_image",
       description:
-        `Upload and send a verified image (magic-byte checked jpg/png/gif/webp) from the active workspace (or antigravity-cli/brain) or a public HTTPS URL.`,
+        `Upload and send a verified image (magic-byte checked jpg/png/gif/webp) from the active workspace${brainHint} or a public HTTPS URL.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -367,7 +368,10 @@ export function createMcpToolDispatcher({
       if (!mid || !SAFE_MESSAGE_ID_RE.test(mid) || mid.includes("..")) {
         throw new Error("Invalid message_id format (must be a single safe identifier segment)");
       }
-      const ownedByTurn = Array.isArray(turn.sentIds) && turn.sentIds.includes(mid);
+      const ownedByTurn =
+        Array.isArray(turn.sentIds) &&
+        (turn.sentIds.includes(`${chatKey}:${mid}`) ||
+          (turn.channels.size === 1 && turn.channels.has(chatKey) && turn.sentIds.includes(mid)));
       const ownedByChannel =
         typeof isBotSentMessageInChannel === "function" ? Boolean(isBotSentMessageInChannel(chatKey, mid)) : false;
       if (!ownedByTurn && !ownedByChannel) {
@@ -427,7 +431,7 @@ export function createMcpToolDispatcher({
         }
         const mid = resp?.message?.id || "";
         const refIdx = extractRefIdxFromSendResp(resp);
-        if (mid) turn.sentIds.push(mid);
+        if (mid) turn.sentIds.push(`${chatKey}:${mid}`);
         recordRefEntry({
           msgIdx: refIdx,
           messageId: mid,
@@ -476,9 +480,11 @@ export function createMcpToolDispatcher({
       if (!text) throw new Error("text must be non-empty");
       const target = pickReplyTarget(ch, args.reply_index);
       const allChunks = chunkTextSafe(text, maxReplyChars);
-      const truncated = allChunks.length > maxTextChunks;
-      const droppedChunks = truncated ? allChunks.length - maxTextChunks : 0;
-      const chunks = allChunks.slice(0, maxTextChunks);
+      const remainingTurnSlots = Math.max(0, maxSendsPerTurn - Number(turn.sentCount || 0));
+      const allowedChunkLimit = Math.min(maxTextChunks, remainingTurnSlots);
+      const truncated = allChunks.length > allowedChunkLimit;
+      const droppedChunks = truncated ? allChunks.length - allowedChunkLimit : 0;
+      const chunks = allChunks.slice(0, allowedChunkLimit);
       if (truncated && chunks.length > 0) {
         chunks[chunks.length - 1] = `${chunks[chunks.length - 1]}\n…（内容过长，已截断剩余 ${droppedChunks} 段）`;
       }
@@ -502,7 +508,7 @@ export function createMcpToolDispatcher({
         const refIdx = extractRefIdxFromSendResp(resp);
         if (mid) {
           ids.push(mid);
-          turn.sentIds.push(mid);
+          turn.sentIds.push(`${chatKey}:${mid}`);
         }
         recordRefEntry({
           msgIdx: refIdx,
@@ -599,7 +605,7 @@ export function createMcpToolDispatcher({
       }
       const mid = resp?.message?.id || "";
       const refIdx = extractRefIdxFromSendResp(resp);
-      if (mid) turn.sentIds.push(mid);
+      if (mid) turn.sentIds.push(`${chatKey}:${mid}`);
       recordRefEntry({
         msgIdx: refIdx,
         messageId: mid,
@@ -619,7 +625,7 @@ export function createMcpToolDispatcher({
         messageId: mid || undefined,
       });
       if (name === "qq_send_image" && hasLocal && typeof markStickerUsed === "function") {
-        void Promise.resolve(markStickerUsed(turn.defaultChatKey, source.localPath)).catch((err) => {
+        void Promise.resolve(markStickerUsed(chatKey, source.localPath)).catch((err) => {
           logWarn("[STICKER] markStickerUsed failed:", err?.message || err);
         });
       }

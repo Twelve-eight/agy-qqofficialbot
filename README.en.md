@@ -29,16 +29,20 @@ A lightweight MCP bridge connecting the official **Google Antigravity CLI (`agy`
   - **`qq_send_text`**: Surrogate-pair-safe chunking (never splits emoji) and explicit truncation notice (`truncated`, `dropped_chunks`) when exceeding max chunks.
   - **`web_fetch`**: Per-hop DNS + IPv4/IPv6 private-range blocking, direct `--resolve` IP pinning, `curl -q --max-filesize`, stdin proxy config (`--config -`, never in `ps`), and query-stripped logs.
 - **Fail-Closed Access Control & Hardened `/link`**
-  - `ALLOWED_GROUPS` defaults to fail-closed (requires explicit group IDs or `ALLOW_ALL_GROUPS=1`); supports `BLOCKED_OPENIDS` and per-`(chat, sender)` inbound rate limiting.
-  - `OWNER_OPENIDS` checks raw incoming QQ author IDs directly (never inherits mutable `person.identities`); owner identities cannot participate in `/link` merges.
-  - `/link` is strictly one-way **C2C create → group consume** (never broadcasts codes in groups), using 8-char 40-bit codes with 90s TTL and 5-fail/hour per-sender lockout (mistyped `/link <arg>` messages are intercepted by the command layer and never enter LLM or history).
-  - Fail-closed startup `SANDBOX_PREFLIGHT=1` verifies Linux unprivileged user namespaces and audits `settings.json`; child env uses a strict **allowlist** (`buildSafeChildEnv`) that always preserves loopback exemptions in `NO_PROXY`/`no_proxy`; secrets can be supplied via systemd `LoadCredential=`.
+  - Subscribes strictly to QQ Group + C2C events (`intents: GROUP_AND_C2C`) and fails closed on `guild` / `dm` events at both the inbound handler and `checkGroupAccess`.
+  - `ALLOWED_GROUPS` defaults to fail-closed (requires explicit group IDs or `ALLOW_ALL_GROUPS=1`); supports `BLOCKED_OPENIDS` and per-`(chat, sender)` inbound rate limiting enforced **before** downloading attachments or writing history for LLM-triggering messages (unmentioned group attachments have a separate lightweight per-minute cap).
+  - `OWNER_OPENIDS` checks raw incoming QQ author IDs directly (never inherits mutable `person.identities`); owner identities cannot participate in `/link` merges; `/myid` helps operators bootstrap their own raw openids and group IDs.
+  - `/link` is strictly one-way **C2C create → group consume** (never broadcasts codes in groups), using 8-char 40-bit codes with 90s TTL and 5-fail/hour per-sender lockout. Unmentioned or throttled group `/link <code>` posts automatically revoke the code and alert the creator via C2C; successful merges also send a C2C confirmation.
+  - Fail-closed startup preflight (independently configurable via `SANDBOX_PREFLIGHT_USERNS` and `SANDBOX_PREFLIGHT_SETTINGS`) verifies Linux unprivileged user namespaces and audits `settings.json` (`enableTerminalSandbox=true`, strict `toolPermission` whitelist `proceed-in-sandbox|request-review|strict`, wildcard `permissions.allow` checks, absolute-path `deny` rules); child env uses a strict **allowlist** (`buildSafeChildEnv`) preserving loopback `NO_PROXY`/`no_proxy`; secrets can be supplied via systemd `LoadCredential=`.
 
 ## Security Model & Boundaries
 
-- **Terminal Sandbox**: `agy --sandbox` relies on Linux unprivileged user namespaces. `SANDBOX_PREFLIGHT=1` fails closed at startup if userns is unavailable or `settings.json` is missing/unsafe; run `npm run probe:sandbox` for an active positive-controlled check.
-- **Built-in File Tools & Single-UID Scope**: `read_file` / `write_file` / `read_url` are governed by absolute-path `settings.json` `permissions.deny` rules (covering `BOT_DATA_DIR`, `/run/credentials`, `~/.gemini/antigravity-cli`, etc., ideally with root-owned read-only `settings.json`), not the OS terminal sandbox. When sharing a single OS UID across groups, `SESSION_SCOPE=channel` isolates sessions, MCP channel authorization, out-of-workspace `memories/` and `history/`, and `cwd`, but cannot prevent built-in `read_file` from traversing `../<other_channel>` inbox files; use separate containers/UIDs for strong multi-tenant isolation.
+- **Terminal Sandbox**: `agy --sandbox` relies on Linux unprivileged user namespaces. Startup preflight fails closed if userns is unavailable or `settings.json` is unsafe (set `SANDBOX_PREFLIGHT_USERNS=0` if only userns is isolated externally while keeping `settings.json` auditing); run `npm run probe:sandbox` for an active check with real `execve` `/proc/$PPID/environ` and `BOT_DATA_DIR` canaries plus a `.turns/` `read_file` positive control.
+- **Built-in File Tools & Single-UID Scope**: `read_file` / `write_file` / `read_url` are governed by absolute-path `settings.json` `permissions.deny` rules (covering `BOT_DATA_DIR`, `/run/credentials`, `~/.gemini/antigravity-cli`, etc.), not the OS terminal sandbox. When sharing a single OS UID across groups, `SESSION_SCOPE=channel` isolates sessions, MCP channel authorization, out-of-workspace `memories/` and `history/`, and `cwd`, but cannot prevent built-in `read_file` from traversing `../<other_channel>` inbox files, `stickers/`, `generated/`, or transient in-flight `.turns/prompt-*.txt` files; use separate containers/UIDs for strong multi-tenant isolation.
+- **Shared Serial Runner**: Even with per-channel sessions, the single bridge process and underlying `agy` quota are shared serially across allowed groups; inbound rate limits reduce abuse velocity rather than providing hard per-tenant quota isolation.
 - **Accidental-Export Guard vs Hard Isolation**: Blocking `.turns/` / internal files inside `qq_send_image` and `qq_send_file` prevents accidental attachment leaks; confidentiality of `.env`, OAuth tokens, `BOT_DATA_DIR/history`, and `BOT_DATA_DIR/memories` comes from keeping them outside the workspace, combined with absolute-path `deny` rules, systemd hardening, and `LoadCredential=`.
+- **Proxy SSRF & IP Pinning**: With `AGY_PROXY`, direct `--resolve` pinning cannot govern proxy-side DNS; enforce private-IP egress blocks on the proxy itself. Inbound attachments and external image URLs use Node >=20 compatible (`{ all: true }`) native `lookup` IP pinning (`src/pinned-fetch.mjs`) across redirects.
+- **Prompt-File Delivery Assumption**: File-backed prompts rely on `agy` permitting workspace-local `read_file` under headless `proceed-in-sandbox` (key rules & `turn_id` appear at both top and bottom of `.turns/prompt-*.txt`); verify on your host with `npm run probe:sandbox`.
 
 ## Quick Start
 
@@ -49,11 +53,15 @@ npm ci
 
 cp .env.example .env
 chmod 600 .env
-# Fill QQBOT_APP_ID, QQBOT_APP_SECRET, OWNER_OPENIDS, and ALLOWED_GROUPS (or ALLOW_ALL_GROUPS=1).
+# Fill QQBOT_APP_ID and QQBOT_APP_SECRET.
+# Bootstrap IDs: send `/myid` in C2C for user_openid, send a group message and copy `group=<ID>` from
+# `[ACCESS_DENY]` into ALLOWED_GROUPS, then send `@Bot /myid` in the group for member_openid.
 
 mkdir -p data workspace && chmod 700 data workspace
 cp config/system-prompt.example.txt data/system-prompt.txt
 ```
+
+**Upgrading from `v1.0.x`:** Re-run `MCP_TOKEN_FILE=./data/mcp-auth.token bash config/mcp-register.example.sh` so `agy` sends the mandatory Bearer header (unauthenticated calls now return HTTP 401 with an `[MCP AUTH 401]` hint). Under the new default `SESSION_SCOPE=channel`, any legacy `workspace/memory.md` is automatically moved out of the workspace to `data/memories/legacy-workspace-memory.md` with log instructions; set `STICKERS_SCOPE=global` if you want to keep sharing a legacy sticker vault.
 
 Configure `~/.gemini/antigravity-cli/settings.json` with **absolute-path** deny rules based on [config/agy-settings.example.json](config/agy-settings.example.json), then register the authenticated local MCP server (`--type` and `--header` must precede `<name>` in `agy` 1.5.x):
 
