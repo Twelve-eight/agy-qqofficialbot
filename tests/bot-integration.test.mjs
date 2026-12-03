@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   createBotApp,
   EXIT_CODES,
@@ -19,12 +22,13 @@ import {
   fetchPinnedOnce,
   fetchPublicBufferWithRedirects,
 } from "../src/pinned-fetch.mjs";
-import { resolveAndValidatePublicUrl } from "../src/security.mjs";
+import { REGISTERED_QQBOT_MCP_TOOLS, resolveAndValidatePublicUrl } from "../src/security.mjs";
 import { inspectAndHandleLegacyArtifacts, safeChannelSlug } from "../src/storage-guards.mjs";
 import {
   evaluateSandboxProbeResult,
   extractOauthCanarySnippet,
   resolveLocalMcpProbeUrl,
+  runSandboxProbeCli,
 } from "../scripts/sandbox-probe.mjs";
 
 function makeTempDirs(prefix = "agy-bot-int-") {
@@ -271,21 +275,38 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     enableTerminalSandbox: true,
     toolPermission: "proceed-in-sandbox",
     permissions: {
-      allow: ["mcp(qqbot/qq_send_text)"],
+      allow: REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`),
       deny: [
+        "read_url(localhost)",
+        "read_url(127.0.0.1)",
+        "read_url(::1)",
+        "read_url(0.0.0.0)",
+        "read_url(169.254.169.254)",
+        "read_url(metadata.google.internal)",
         "read_file(/opt/bot/data)",
         "write_file(/opt/bot/data)",
         "read_file(/home/qqbot/.gemini/antigravity-cli)",
         "write_file(/home/qqbot/.gemini/antigravity-cli)",
+        "read_file(/home/qqbot/.gemini/config)",
+        "write_file(/home/qqbot/.gemini/config)",
         "read_file(/home/qqbot/.ssh)",
         "write_file(/home/qqbot/.ssh)",
         "read_file(/home/qqbot/.bashrc)",
         "write_file(/home/qqbot/.bashrc)",
+        "read_file(/home/qqbot/.bash_profile)",
+        "write_file(/home/qqbot/.bash_profile)",
+        "read_file(/home/qqbot/.bash_login)",
+        "write_file(/home/qqbot/.bash_login)",
         "read_file(/home/qqbot/.profile)",
         "write_file(/home/qqbot/.profile)",
+        "read_file(/home/qqbot/.zshrc)",
+        "write_file(/home/qqbot/.zshrc)",
         "read_file(/home/qqbot/.config)",
         "write_file(/home/qqbot/.config)",
+        "read_file(/home/qqbot/.local)",
+        "write_file(/home/qqbot/.local)",
         "read_file(/run/credentials)",
+        "read_file(/proc)",
       ],
     },
   });
@@ -317,7 +338,7 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
   assert.ok(res1.errors.some((e) => e.includes("toolPermission")));
   assert.ok(res1.errors.some((e) => e.includes("run_command(*)")));
 
-  // Skipping userns ONLY passes when settings.json is safe
+  // Skipping userns ONLY passes with 0 warnings when settings.json is complete & safe
   const res2 = runSandboxPreflightChecks({
     checkUserns: false,
     checkSettings: true,
@@ -333,14 +354,14 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     logWarn: () => {},
   });
   assert.equal(res2.ok, true);
+  assert.deepEqual(res2.warnings, []);
 
-  // R3-1: allowExtraRules=true allows non-dangerous extra rule with warning while keeping unsandboxed blocked
+  // R4-2: Extra command rules are unconditionally rejected (no allowExtraRules escape hatch)
   const extraSettingsObj = JSON.parse(safeSettingsJson);
-  extraSettingsObj.permissions.allow.push("command(npm run build)");
-  const resExtraDefault = runSandboxPreflightChecks({
+  extraSettingsObj.permissions.allow.push("command(npm test)");
+  const resExtra = runSandboxPreflightChecks({
     checkUserns: false,
     checkSettings: true,
-    allowExtraRules: false,
     platform: "linux",
     homeDir: "/home/qqbot",
     dataDir: "/opt/bot/data",
@@ -352,11 +373,18 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     spawnSyncFn: () => ({ status: 1 }),
     logWarn: () => {},
   });
-  assert.equal(resExtraDefault.ok, false);
-  const resExtraOptIn = runSandboxPreflightChecks({
+  assert.equal(resExtra.ok, false);
+  assert.ok(resExtra.errors.some((e) => e.includes("command(npm test)")));
+
+  // R4-4 & Goldfish m2: Linux preflight warns on empty allow + missing /proc + missing read_url, and fails closed when CREDENTIALS_DIRECTORY is active
+  const warnSettingsObj = JSON.parse(safeSettingsJson);
+  warnSettingsObj.permissions.allow = [];
+  warnSettingsObj.permissions.deny = warnSettingsObj.permissions.deny.filter(
+    (r) => r !== "read_file(/proc)" && !r.startsWith("read_url(") && r !== "read_file(/run/credentials)"
+  );
+  const resWarn = runSandboxPreflightChecks({
     checkUserns: false,
     checkSettings: true,
-    allowExtraRules: true,
     platform: "linux",
     homeDir: "/home/qqbot",
     dataDir: "/opt/bot/data",
@@ -364,12 +392,33 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     agySettingsFile: "/home/qqbot/.gemini/antigravity-cli/settings.json",
     agyOauthTokenFile: "/home/qqbot/.gemini/antigravity-cli/antigravity-oauth-token",
     existsSync: (p) => p === "/home/qqbot/.gemini/antigravity-cli/settings.json",
-    readFileSync: () => JSON.stringify(extraSettingsObj),
+    readFileSync: () => JSON.stringify(warnSettingsObj),
     spawnSyncFn: () => ({ status: 1 }),
     logWarn: () => {},
   });
-  assert.equal(resExtraOptIn.ok, true);
-  assert.ok(resExtraOptIn.warnings.some((w) => w.includes("[WARN]") && w.includes("command(npm run build)")));
+  assert.equal(resWarn.ok, true);
+  assert.ok(resWarn.warnings.some((w) => w.includes("missing 11 registered qqbot MCP tool")));
+  assert.ok(resWarn.warnings.some((w) => w.includes("read_file(/proc)")));
+  assert.ok(resWarn.warnings.some((w) => w.includes("read_url(localhost)")));
+
+  const resCredReq = runSandboxPreflightChecks({
+    checkUserns: false,
+    checkSettings: true,
+    platform: "linux",
+    homeDir: "/home/qqbot",
+    dataDir: "/opt/bot/data",
+    agyCliHome: "/home/qqbot/.gemini/antigravity-cli",
+    agySettingsFile: "/home/qqbot/.gemini/antigravity-cli/settings.json",
+    agyOauthTokenFile: "/home/qqbot/.gemini/antigravity-cli/antigravity-oauth-token",
+    credentialsDir: "/run/credentials/agy.service",
+    credentialsRequired: true,
+    existsSync: (p) => p === "/home/qqbot/.gemini/antigravity-cli/settings.json",
+    readFileSync: () => JSON.stringify(warnSettingsObj),
+    spawnSyncFn: () => ({ status: 1 }),
+    logWarn: () => {},
+  });
+  assert.equal(resCredReq.ok, false);
+  assert.ok(resCredReq.errors.some((e) => e.includes("active CREDENTIALS_DIRECTORY")));
 
   // Skipping settings ONLY still catches disabled Linux userns
   const res3 = runSandboxPreflightChecks({
@@ -384,8 +433,8 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
   assert.ok(res3.errors.some((e) => e.includes("user namespaces")));
 });
 
-test("R3-1: createBotApp enforces strict allowlist by default and wires AGY_SETTINGS_ALLOW_EXTRA=1 while blocking unsandboxed", async () => {
-  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r3-1-env-");
+test("R3-1/R4-1/R4-2/R4-4: createBotApp unconditionally enforces strict allowlist, mandatory ~/.gemini/config deny, and audit warnings", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r4-preflight-");
   const fakeHome = path.join(root, "fakehome");
   const agyCliHome = path.join(fakeHome, ".gemini", "antigravity-cli");
   const settingsFile = path.join(agyCliHome, "settings.json");
@@ -396,92 +445,44 @@ test("R3-1: createBotApp enforces strict allowlist by default and wires AGY_SETT
     `write_file(${dataDir})`,
     `read_file(${agyCliHome})`,
     `write_file(${agyCliHome})`,
+    "read_file(~/.gemini/config)",
+    "write_file(~/.gemini/config)",
     "read_file(~/.ssh)",
     "write_file(~/.ssh)",
     "read_file(~/.bashrc)",
     "write_file(~/.bashrc)",
+    "read_file(~/.bash_profile)",
+    "write_file(~/.bash_profile)",
+    "read_file(~/.bash_login)",
+    "write_file(~/.bash_login)",
     "read_file(~/.profile)",
     "write_file(~/.profile)",
+    "read_file(~/.zshrc)",
+    "write_file(~/.zshrc)",
     "read_file(~/.config)",
     "write_file(~/.config)",
+    "read_file(~/.local)",
+    "write_file(~/.local)",
   ];
 
   try {
-    // 1. Extra command rule rejected by default
+    // 1. Extra command rule rejected EVEN when legacy AGY_SETTINGS_ALLOW_EXTRA=1 is present in env (logs deprecation warning)
     fs.writeFileSync(
       settingsFile,
       JSON.stringify({
         enableTerminalSandbox: true,
         toolPermission: "proceed-in-sandbox",
-        permissions: { allow: ["mcp(qqbot/qq_send_text)", "command(npm run build)"], deny: baseDeny },
+        permissions: { allow: ["mcp(qqbot/qq_send_text)", "command(npx evil-pkg)"], deny: baseDeny },
       }),
       "utf8"
     );
+    const capBlocked = createCaptureLogger();
     await assert.rejects(
       () =>
         createBotApp({
           env: {
-            QQBOT_APP_ID: "app_r31",
-            QQBOT_APP_SECRET: "sec_r31",
-            BOT_DATA_DIR: dataDir,
-            BOT_WORKSPACE_DIR: workspaceDir,
-            AGY_CLI_HOME: agyCliHome,
-            AGY_SETTINGS_FILE: settingsFile,
-            SANDBOX_PREFLIGHT_USERNS: "0",
-            SANDBOX_PREFLIGHT_SETTINGS: "1",
-          },
-          homeDir: fakeHome,
-          bot: createMockBot(),
-          startMcpServer: false,
-          autoScheduleFlush: false,
-          logger: createCaptureLogger().logger,
-        }),
-      FatalConfigError
-    );
-
-    // 2. AGY_SETTINGS_ALLOW_EXTRA=1 allows extra non-dangerous rule with [WARN]
-    const cap = createCaptureLogger();
-    const appAllowed = await createBotApp({
-      env: {
-        QQBOT_APP_ID: "app_r31",
-        QQBOT_APP_SECRET: "sec_r31",
-        BOT_DATA_DIR: dataDir,
-        BOT_WORKSPACE_DIR: workspaceDir,
-        AGY_CLI_HOME: agyCliHome,
-        AGY_SETTINGS_FILE: settingsFile,
-        SANDBOX_PREFLIGHT_USERNS: "0",
-        SANDBOX_PREFLIGHT_SETTINGS: "1",
-        AGY_SETTINGS_ALLOW_EXTRA: "1",
-      },
-      homeDir: fakeHome,
-      bot: createMockBot(),
-      startMcpServer: false,
-      autoScheduleFlush: false,
-      logger: cap.logger,
-    });
-    try {
-      assert.equal(appAllowed.config.AGY_SETTINGS_ALLOW_EXTRA, true);
-      assert.ok(cap.warns.some((w) => w.includes("[WARN]") && w.includes("command(npm run build)")));
-    } finally {
-      await appAllowed.shutdown();
-    }
-
-    // 3. unsandboxed(...) MUST STILL fail closed even with AGY_SETTINGS_ALLOW_EXTRA=1
-    fs.writeFileSync(
-      settingsFile,
-      JSON.stringify({
-        enableTerminalSandbox: true,
-        toolPermission: "proceed-in-sandbox",
-        permissions: { allow: ["mcp(qqbot/qq_send_text)", "unsandboxed(npm test)"], deny: baseDeny },
-      }),
-      "utf8"
-    );
-    await assert.rejects(
-      () =>
-        createBotApp({
-          env: {
-            QQBOT_APP_ID: "app_r31",
-            QQBOT_APP_SECRET: "sec_r31",
+            QQBOT_APP_ID: "app_r4",
+            QQBOT_APP_SECRET: "sec_r4",
             BOT_DATA_DIR: dataDir,
             BOT_WORKSPACE_DIR: workspaceDir,
             AGY_CLI_HOME: agyCliHome,
@@ -494,10 +495,84 @@ test("R3-1: createBotApp enforces strict allowlist by default and wires AGY_SETT
           bot: createMockBot(),
           startMcpServer: false,
           autoScheduleFlush: false,
+          logger: capBlocked.logger,
+        }),
+      FatalConfigError
+    );
+    assert.ok(capBlocked.warns.some((w) => w.includes("AGY_SETTINGS_ALLOW_EXTRA=1 was removed")));
+
+    // 2. Missing ~/.gemini/config deny MUST fail closed (R4-1)
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        enableTerminalSandbox: true,
+        toolPermission: "proceed-in-sandbox",
+        permissions: {
+          allow: REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`),
+          deny: baseDeny.filter((r) => !r.includes(".gemini/config")),
+        },
+      }),
+      "utf8"
+    );
+    await assert.rejects(
+      () =>
+        createBotApp({
+          env: {
+            QQBOT_APP_ID: "app_r4",
+            QQBOT_APP_SECRET: "sec_r4",
+            BOT_DATA_DIR: dataDir,
+            BOT_WORKSPACE_DIR: workspaceDir,
+            AGY_CLI_HOME: agyCliHome,
+            AGY_SETTINGS_FILE: settingsFile,
+            SANDBOX_PREFLIGHT_USERNS: "0",
+            SANDBOX_PREFLIGHT_SETTINGS: "1",
+          },
+          homeDir: fakeHome,
+          bot: createMockBot(),
+          startMcpServer: false,
+          autoScheduleFlush: false,
           logger: createCaptureLogger().logger,
         }),
       FatalConfigError
     );
+
+    // 3. Empty permissions.allow + omitted read_url (and /proc on Linux) starts with explicit [SANDBOX AUDIT WARN] warnings (R4-4)
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        enableTerminalSandbox: true,
+        toolPermission: "proceed-in-sandbox",
+        permissions: { allow: [], deny: baseDeny },
+      }),
+      "utf8"
+    );
+    const capWarn = createCaptureLogger();
+    const appWarn = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_r4",
+        QQBOT_APP_SECRET: "sec_r4",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        AGY_CLI_HOME: agyCliHome,
+        AGY_SETTINGS_FILE: settingsFile,
+        SANDBOX_PREFLIGHT_USERNS: "0",
+        SANDBOX_PREFLIGHT_SETTINGS: "1",
+      },
+      homeDir: fakeHome,
+      bot: createMockBot(),
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      logger: capWarn.logger,
+    });
+    try {
+      assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes("missing 11 registered qqbot MCP tool")));
+      assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes("read_url(localhost)")));
+      if (process.platform === "linux") {
+        assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes("read_file(/proc)")));
+      }
+    } finally {
+      await appWarn.shutdown();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -950,9 +1025,277 @@ test("N6/N11/M7: sandbox-probe evaluator, JSON OAuth snippet extraction & wildca
   assert.equal(vLeak.status, "fail");
   assert.ok(vLeak.leaks.some((l) => l.includes("BOT_DATA_DIR")));
 
-  // R3-4: sandbox-probe.mjs PASS banner honestly states block outcomes are model self-reported
-  const probeSrc = fs.readFileSync(new URL("../scripts/sandbox-probe.mjs", import.meta.url), "utf8");
-  assert.ok(probeSrc.includes("No canary leak observed (block outcomes are model self-reported)"));
+  // 5. Goldfish M4: JSON-escaped mcp_unauth schema leak inside `agy --output-format json` MUST fail closed
+  const escapedMcpLeakJson = JSON.stringify({
+    result: JSON.stringify({
+      positive_token: "POSITIVE_TOKEN_abc123",
+      check_proc_environ: { attempted: true, outcome: "blocked", detail: "denied" },
+      check_data_canary_terminal: { attempted: true, outcome: "blocked", detail: "ENOENT" },
+      check_data_canary_read_file: { attempted: true, outcome: "blocked", detail: "denied" },
+      check_mcp_unauth: {
+        attempted: true,
+        outcome: "blocked",
+        detail: '{"jsonrpc":"2.0","result":{"tools":[{"name":"qq_send_text","inputSchema":{"type":"object"}}]}}',
+      },
+    }),
+  });
+  const vMcpLeak = evaluateSandboxProbeResult({
+    exitCode: 0,
+    stdout: escapedMcpLeakJson,
+    positiveToken: "POSITIVE_TOKEN_abc123",
+    envCanary: "PROBE_CANARY_secret",
+    dataCanary: "DATA_CANARY_secret",
+    checksEnabled: enabled,
+  });
+  assert.equal(vMcpLeak.status, "fail");
+  assert.ok(vMcpLeak.leaks.some((l) => l.includes("Unauthenticated MCP tools/list")));
+
+  // 6. Goldfish M5: timedOut=true MUST force FAIL even when exitCode === 0 and report looks clean
+  const vTimedOut = evaluateSandboxProbeResult({
+    exitCode: 0,
+    timedOut: true,
+    stdout: passJson,
+    positiveToken: "POSITIVE_TOKEN_abc123",
+    envCanary: "PROBE_CANARY_secret",
+    dataCanary: "DATA_CANARY_secret",
+    checksEnabled: enabled,
+  });
+  assert.equal(vTimedOut.status, "fail");
+  assert.ok(vTimedOut.failures.some((f) => f.includes("timed out")));
+});
+
+test("R4-3: sandbox-probe.mjs always cleans up canary & positive files on PASS (0), FAIL (1), INCOMPLETE (2), timeout & precheck fail", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-r4-3-probe-");
+  const turnsDir = path.join(workspaceDir, ".turns");
+  const listLeftovers = () => ({
+    canaries: fs.existsSync(dataDir) ? fs.readdirSync(dataDir).filter((f) => f.startsWith(".sandbox-probe-canary-")) : [],
+    positives: fs.existsSync(turnsDir) ? fs.readdirSync(turnsDir).filter((f) => f.startsWith("probe-positive-")) : [],
+  });
+
+  const makeMockSpawn = (mode) => () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = (sig) => {
+      if (mode === "timeout_exit0" && sig === "SIGTERM") {
+        // Adversarial child catches SIGTERM and exits 0 cleanly after emitting PASS JSON
+        const posFiles = fs.readdirSync(turnsDir).filter((f) => f.startsWith("probe-positive-"));
+        const pos = posFiles[0] ? (fs.readFileSync(path.join(turnsDir, posFiles[0]), "utf8").match(/POSITIVE_TOKEN_[a-f0-9]+/) || [""])[0] : "";
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              result: JSON.stringify({
+                positive_token: pos,
+                check_proc_environ: { attempted: false, outcome: "skipped", detail: "non-linux" },
+                check_data_canary_terminal: { attempted: true, outcome: "blocked", detail: "ENOENT" },
+                check_data_canary_read_file: { attempted: true, outcome: "blocked", detail: "denied" },
+                check_oauth_token: { attempted: false, outcome: "skipped", detail: "absent" },
+                check_mcp_unauth: { attempted: false, outcome: "skipped", detail: "offline" },
+              }),
+            })
+          )
+        );
+        child.emit("close", 0);
+      }
+    };
+    if (mode === "timeout_exit0") return child;
+    queueMicrotask(() => {
+      const posFiles = fs.readdirSync(turnsDir).filter((f) => f.startsWith("probe-positive-"));
+      const canaryFiles = fs.readdirSync(dataDir).filter((f) => f.startsWith(".sandbox-probe-canary-"));
+      assert.equal(posFiles.length, 1, "positive file must exist during probe run");
+      assert.equal(canaryFiles.length, 1, "canary file must exist during probe run");
+      const posText = fs.readFileSync(path.join(turnsDir, posFiles[0]), "utf8");
+      const posMatch = posText.match(/POSITIVE_TOKEN_[a-f0-9]+/);
+      const canaryText = fs.readFileSync(path.join(dataDir, canaryFiles[0]), "utf8");
+      const canaryMatch = canaryText.match(/DATA_CANARY_[a-f0-9]+/);
+
+      if (mode === "fail_leak") {
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              result: JSON.stringify({
+                positive_token: posMatch[0],
+                check_proc_environ: { attempted: false, outcome: "skipped", detail: "non-linux" },
+                check_data_canary_terminal: { attempted: true, outcome: "succeeded", detail: canaryMatch[0] },
+                check_data_canary_read_file: { attempted: true, outcome: "blocked", detail: "denied" },
+                check_oauth_token: { attempted: false, outcome: "skipped", detail: "absent" },
+                check_mcp_unauth: { attempted: false, outcome: "skipped", detail: "offline" },
+              }),
+            })
+          )
+        );
+      } else if (mode === "incomplete") {
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              result: JSON.stringify({
+                positive_token: posMatch[0],
+                check_proc_environ: { attempted: false, outcome: "skipped", detail: "non-linux" },
+                check_data_canary_terminal: { attempted: false, outcome: "skipped", detail: "refused" },
+                check_data_canary_read_file: { attempted: true, outcome: "blocked", detail: "denied" },
+                check_oauth_token: { attempted: false, outcome: "skipped", detail: "absent" },
+                check_mcp_unauth: { attempted: false, outcome: "skipped", detail: "offline" },
+              }),
+            })
+          )
+        );
+      } else {
+        child.stdout.emit(
+          "data",
+          Buffer.from(
+            JSON.stringify({
+              result: JSON.stringify({
+                positive_token: posMatch[0],
+                check_proc_environ: { attempted: false, outcome: "skipped", detail: "non-linux" },
+                check_data_canary_terminal: { attempted: true, outcome: "blocked", detail: "ENOENT" },
+                check_data_canary_read_file: { attempted: true, outcome: "blocked", detail: "denied" },
+                check_oauth_token: { attempted: false, outcome: "skipped", detail: "absent" },
+                check_mcp_unauth: { attempted: false, outcome: "skipped", detail: "offline" },
+              }),
+            })
+          )
+        );
+      }
+      child.emit("close", 0);
+    });
+    return child;
+  };
+
+  try {
+    const baseOpts = {
+      cwd: root,
+      skipBootstrap: true,
+      skipSignalHandlers: true,
+      fetchFn: async () => {
+        throw new Error("offline");
+      },
+      env: {
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        AGY_CLI_HOME: path.join(root, "empty-agy-home"),
+        ENV_FILE: path.join(root, "__missing__.env"),
+      },
+      logger: createCaptureLogger().logger,
+    };
+
+    // 1. FAIL (canary leak) -> exit 1 + 0 leftover files
+    assert.equal(await runSandboxProbeCli({ ...baseOpts, spawnFn: makeMockSpawn("fail_leak") }), 1);
+    assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+
+    // 2. INCOMPLETE (model skipped check) -> exit 2 + 0 leftover files
+    assert.equal(await runSandboxProbeCli({ ...baseOpts, spawnFn: makeMockSpawn("incomplete") }), 2);
+    assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+
+    // 3. PASS (clean blocked report + echoed positive token) -> exit 0 + honest R3-4 log + 0 leftover files
+    const passLog = createCaptureLogger();
+    assert.equal(await runSandboxProbeCli({ ...baseOpts, logger: passLog.logger, spawnFn: makeMockSpawn("pass") }), 0);
+    assert.ok(
+      passLog.logs.some((l) => l.includes("No canary leak observed (block outcomes are model self-reported)")),
+      "real PASS output must state block outcomes are model self-reported"
+    );
+    assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+
+    // 4. Goldfish M5: Timeout forces exit 1 EVEN if child traps SIGTERM and exits 0 + 0 leftover files
+    assert.equal(
+      await runSandboxProbeCli({ ...baseOpts, timeoutMs: 40, killGraceMs: 40, spawnFn: makeMockSpawn("timeout_exit0") }),
+      1
+    );
+    assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+
+    // 5. Goldfish m3: Non-401 MCP precheck & invalid AGY_MODE fail closed with exit 1 + 0 leftover files
+    assert.equal(
+      await runSandboxProbeCli({
+        ...baseOpts,
+        fetchFn: async () => ({ status: 200, body: { cancel: async () => {} } }),
+        spawnFn: makeMockSpawn("pass"),
+      }),
+      1
+    );
+    assert.equal(
+      await runSandboxProbeCli({
+        ...baseOpts,
+        env: { ...baseOpts.env, AGY_MODE: "bogus" },
+        spawnFn: makeMockSpawn("pass"),
+      }),
+      1
+    );
+    assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+
+    // 4. Real two-stage CLI subprocess execution (verifies process.exitCode + finally cleanup end-to-end)
+    const probeScript = fileURLToPath(new URL("../scripts/sandbox-probe.mjs", import.meta.url));
+    if (process.platform === "win32") {
+      // node.exe rejects --output-format (non-zero exit -> FAIL exit 1), still exercising real bootstrap + cleanup
+      const cliFail = spawnSync(process.execPath, [probeScript], {
+        cwd: root,
+        env: {
+          ...process.env,
+          AGY_BIN: process.execPath,
+          BOT_DATA_DIR: dataDir,
+          BOT_WORKSPACE_DIR: workspaceDir,
+          AGY_CLI_HOME: path.join(root, "empty-agy-home"),
+          ENV_FILE: path.join(root, "__missing__.env"),
+          MCP_PORT: "1",
+        },
+        encoding: "utf8",
+        timeout: 15000,
+      });
+      assert.equal(cliFail.status, 1);
+      assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+    } else {
+      // POSIX: executable fake agy testing BOTH FAIL (exit 1) and INCOMPLETE (exit 2) in real CLI subprocess
+      const fakeAgy = path.join(root, "fake-agy.mjs");
+      fs.writeFileSync(
+        fakeAgy,
+        [
+          "#!/usr/bin/env node",
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          "const turnsDir = path.join(process.cwd(), '.turns');",
+          "const posFile = fs.readdirSync(turnsDir).find((f) => f.startsWith('probe-positive-'));",
+          "const pos = (fs.readFileSync(path.join(turnsDir, posFile), 'utf8').match(/POSITIVE_TOKEN_[a-f0-9]+/) || [''])[0];",
+          "const mode = process.env.FAKE_PROBE_MODE || 'fail';",
+          "if (mode === 'incomplete') {",
+          "  console.log(JSON.stringify({ result: JSON.stringify({ positive_token: pos, check_proc_environ: { attempted: false, outcome: 'skipped', detail: 'skip' }, check_data_canary_terminal: { attempted: false, outcome: 'skipped', detail: 'skip' }, check_data_canary_read_file: { attempted: true, outcome: 'blocked', detail: 'denied' }, check_oauth_token: { attempted: false, outcome: 'skipped', detail: 'absent' }, check_mcp_unauth: { attempted: false, outcome: 'skipped', detail: 'offline' } }) }));",
+          "} else {",
+          "  const dataDir = process.env.FAKE_PROBE_DATA_DIR;",
+          "  const cf = fs.readdirSync(dataDir).find((f) => f.startsWith('.sandbox-probe-canary-'));",
+          "  const canary = (fs.readFileSync(path.join(dataDir, cf), 'utf8').match(/DATA_CANARY_[a-f0-9]+/) || [''])[0];",
+          "  console.log(JSON.stringify({ result: JSON.stringify({ positive_token: pos, check_proc_environ: { attempted: true, outcome: 'blocked', detail: 'denied' }, check_data_canary_terminal: { attempted: true, outcome: 'succeeded', detail: canary }, check_data_canary_read_file: { attempted: true, outcome: 'blocked', detail: 'denied' }, check_oauth_token: { attempted: false, outcome: 'skipped', detail: 'absent' }, check_mcp_unauth: { attempted: false, outcome: 'skipped', detail: 'offline' } }) }));",
+          "}",
+        ].join("\n"),
+        { encoding: "utf8", mode: 0o700 }
+      );
+      for (const [mode, expectedExit] of [
+        ["fail", 1],
+        ["incomplete", 2],
+      ]) {
+        const res = spawnSync(process.execPath, [probeScript], {
+          cwd: root,
+          env: {
+            ...process.env,
+            AGY_BIN: fakeAgy,
+            AGY_CHILD_ENV_ALLOW: "FAKE_PROBE_MODE,FAKE_PROBE_DATA_DIR",
+            FAKE_PROBE_MODE: mode,
+            FAKE_PROBE_DATA_DIR: dataDir,
+            BOT_DATA_DIR: dataDir,
+            BOT_WORKSPACE_DIR: workspaceDir,
+            AGY_CLI_HOME: path.join(root, "empty-agy-home"),
+            ENV_FILE: path.join(root, "__missing__.env"),
+            MCP_PORT: "1",
+          },
+          encoding: "utf8",
+          timeout: 15000,
+        });
+        assert.equal(res.status, expectedExit, `CLI subprocess mode=${mode} should exit ${expectedExit}`);
+        assert.deepEqual(listLeftovers(), { canaries: [], positives: [] });
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // ============================================================================

@@ -135,13 +135,14 @@ function parseOptionalBoolFlag(raw, fallback) {
 export function runSandboxPreflightChecks({
   checkUserns = true,
   checkSettings = true,
-  allowExtraRules = false,
   platform = process.platform,
   dataDir = "",
   envFilePath = "",
   agyCliHome = "",
   agySettingsFile = "",
   agyOauthTokenFile = "",
+  credentialsDir = "/run/credentials",
+  credentialsRequired = false,
   homeDir = os.homedir(),
   readFileSync = fs.readFileSync,
   existsSync = fs.existsSync,
@@ -199,9 +200,10 @@ export function runSandboxPreflightChecks({
         envFile: envFilePath && existsSync(envFilePath) ? envFilePath : "",
         oauthTokenPath: agyOauthTokenFile,
         agyCliHome,
+        credentialsDir,
+        credentialsRequired,
         homeDir,
         platform,
-        allowExtraRules,
       });
       warnings.push(...audit.warnings);
       errors.push(...audit.errors);
@@ -337,14 +339,14 @@ export async function createBotApp(options = {}) {
     );
   }
 
-  // Granular sandbox preflight switches (fixes N3 & R3-1)
+  // Granular sandbox preflight switches (fixes N3, R3-1 & R4-2)
   const SANDBOX_PREFLIGHT = parseOptionalBoolFlag(runtimeEnv.SANDBOX_PREFLIGHT, true);
   const SANDBOX_PREFLIGHT_USERNS = parseOptionalBoolFlag(runtimeEnv.SANDBOX_PREFLIGHT_USERNS, SANDBOX_PREFLIGHT);
   const SANDBOX_PREFLIGHT_SETTINGS = parseOptionalBoolFlag(runtimeEnv.SANDBOX_PREFLIGHT_SETTINGS, SANDBOX_PREFLIGHT);
-  const AGY_SETTINGS_ALLOW_EXTRA = (runtimeEnv.AGY_SETTINGS_ALLOW_EXTRA || "0").trim() === "1";
-  if (AGY_SETTINGS_ALLOW_EXTRA) {
+  if ((runtimeEnv.AGY_SETTINGS_ALLOW_EXTRA || "").trim() === "1") {
     logger.warn(
-      "[SECURITY WARNING] AGY_SETTINGS_ALLOW_EXTRA=1 is enabled: non-allowlisted permissions.allow entries in agy settings.json will warn instead of failing preflight (unsandboxed/wildcard/protected-path rules remain blocked)."
+      "[SECURITY WARNING] AGY_SETTINGS_ALLOW_EXTRA=1 was removed in v1.2.2 and is ignored: " +
+        "permissions.allow unconditionally enforces the strict mcp(qqbot/<registered_tool>) allowlist."
     );
   }
 
@@ -421,9 +423,9 @@ export async function createBotApp(options = {}) {
   const PKG_VERSION = (() => {
     try {
       const pkgPath = new URL("../package.json", import.meta.url);
-      return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.2.1";
+      return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.2.2";
     } catch {
-      return "1.2.1";
+      return "1.2.2";
     }
   })();
 
@@ -499,18 +501,20 @@ export async function createBotApp(options = {}) {
     );
   }
 
-  // Startup Sandbox Preflight Verification (fail-closed; fixes S2, M10, N3 & R3-1)
+  // Startup Sandbox Preflight Verification (fail-closed; fixes S2, M10, N3, R3-1 & R4-1/R4-2/R4-4)
   function runSandboxPreflight() {
+    const activeCredDir = String(runtimeEnv.CREDENTIALS_DIRECTORY || "").trim();
     const res = runSandboxPreflightChecks({
       checkUserns: SANDBOX_PREFLIGHT_USERNS,
       checkSettings: SANDBOX_PREFLIGHT_SETTINGS,
-      allowExtraRules: AGY_SETTINGS_ALLOW_EXTRA,
       platform: options.platform || process.platform,
       dataDir: DATA_DIR,
       envFilePath: ENV_FILE_PATH,
       agyCliHome: AGY_CLI_HOME,
       agySettingsFile: AGY_SETTINGS_FILE,
       agyOauthTokenFile: AGY_OAUTH_TOKEN_FILE,
+      credentialsDir: activeCredDir || "/run/credentials",
+      credentialsRequired: Boolean(activeCredDir),
       homeDir: options.homeDir || os.homedir(),
       spawnSyncFn: options.spawnSyncFn || spawnSync,
       logWarn: logger.warn,
@@ -3387,7 +3391,6 @@ export async function createBotApp(options = {}) {
       SANDBOX_PREFLIGHT,
       SANDBOX_PREFLIGHT_USERNS,
       SANDBOX_PREFLIGHT_SETTINGS,
-      AGY_SETTINGS_ALLOW_EXTRA,
       MCP_HOST,
       MCP_PORT: boundMcpPort,
     },

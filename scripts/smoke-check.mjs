@@ -99,6 +99,7 @@ for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.j
     "disabled",
   ]);
   const pkgMeta = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const lockMeta = JSON.parse(fs.readFileSync(path.join(ROOT, "package-lock.json"), "utf8"));
   const pluginMeta = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
   const unknownKeys = Object.keys(pluginMeta).filter((k) => !ALLOWED_PLUGIN_FIELDS.has(k));
   const logoRel = typeof pluginMeta.logo === "string" ? pluginMeta.logo.trim() : "";
@@ -113,7 +114,10 @@ for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.j
     pluginMeta.suggestedPrompts.length >= 1 &&
     pluginMeta.suggestedPrompts.length <= 3 &&
     pluginMeta.suggestedPrompts.every((p) => typeof p === "string" && p.trim().length > 0);
-  const versionOk = pluginMeta.version === pkgMeta.version;
+  const versionOk =
+    pluginMeta.version === pkgMeta.version &&
+    lockMeta.version === pkgMeta.version &&
+    lockMeta.packages?.[""]?.version === pkgMeta.version;
   const nameOk = pluginMeta.name === pkgMeta.name && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(pluginMeta.name || "");
   const noAgentsDir = !fs.existsSync(path.join(ROOT, "agents"));
   const skillPath = path.join(ROOT, "skills", "agy-qqofficialbot-setup", "SKILL.md");
@@ -136,6 +140,20 @@ for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.j
     ]
       .filter(Boolean)
       .join("; ") || `v${pluginMeta.version}, logo=${logoRel}`
+  );
+
+  const readmeZh = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const readmeEn = fs.readFileSync(path.join(ROOT, "README.en.md"), "utf8");
+  const pluginInstallDocsSafe =
+    readmeZh.includes("agy plugin install https://github.com/Twelve-eight/agy-qqofficialbot") &&
+    readmeZh.includes("agy plugin validate --strict") &&
+    readmeEn.includes("agy plugin install https://github.com/Twelve-eight/agy-qqofficialbot") &&
+    readmeEn.includes("agy plugin validate --strict") &&
+    !readmeZh.includes("软链或克隆至 `~/.gemini/config/plugins/agy-qqofficialbot`") &&
+    !readmeEn.includes("Clone or symlink this repository under `~/.gemini/config/plugins/agy-qqofficialbot`");
+  check(
+    "README plugin install docs use official CLI & forbid runtime dir symlink/install",
+    pluginInstallDocsSafe
   );
 }
 
@@ -211,15 +229,23 @@ check(
     !isPathInsideDir("/opt/bot/workspace2/a.png", "/opt/bot/workspace", "linux")
 );
 
-// 7. Full-repo secret & PII hygiene scan (with dynamically built positive control)
-function walkRepoFiles(dir, out = []) {
+// 7. Full-repo secret & PII hygiene scan (with dynamically built positive control; skips gitignored runtime dirs/files)
+const RUNTIME_IGNORED_ROOT_DIRS = new Set(["node_modules", ".git", "dist", "data", "workspace"]);
+const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|bin|wasm|exe|dll|so|dylib)$/i;
+function isRuntimeIgnoredFile(name) {
+  if (name === "package-lock.json") return true;
+  if (name === ".env" || (name.startsWith(".env.") && name !== ".env.example")) return true;
+  if (/\.(?:log|tmp|bak)$/i.test(name) || /\.bak-/i.test(name)) return true;
+  if (BINARY_EXT_RE.test(name)) return true;
+  return false;
+}
+function walkRepoFiles(dir, out = [], depth = 0) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === "node_modules" || ent.name === ".git" || ent.name === "dist" || ent.name === "package-lock.json") {
-      continue;
-    }
+    if (ent.name === "node_modules" || ent.name === ".git" || ent.name === "dist") continue;
+    if (depth === 0 && ent.isDirectory() && RUNTIME_IGNORED_ROOT_DIRS.has(ent.name)) continue;
     const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) walkRepoFiles(full, out);
-    else out.push(full);
+    if (ent.isDirectory()) walkRepoFiles(full, out, depth + 1);
+    else if (!isRuntimeIgnoredFile(ent.name)) out.push(full);
   }
   return out;
 }

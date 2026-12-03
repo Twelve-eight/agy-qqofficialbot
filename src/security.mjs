@@ -1107,51 +1107,108 @@ export function createLinkCodeManager({ ttlMs = 90_000, maxFailsPerHour = 5 } = 
   };
 }
 
-function normalizeAuditPath(p, homeDir = os.homedir(), platform = process.platform) {
-  let s = String(p || "").trim();
-  if (!s) return "";
+function hasDotDotSegment(rawPath, platform = process.platform) {
+  const s = String(rawPath || "");
+  if (!s) return false;
+  const parts = platform === "win32" ? s.split(/[\\/]/) : s.split("/");
+  return parts.includes("..");
+}
+
+/**
+ * Parse a `read_file(...)` / `write_file(...)` deny path into a normalized base path and glob mode.
+ * Returns `{ path, globKind: "exact" | "recursive" | "shallow" }` or `null` if invalid/unsafe.
+ *
+ * Security invariants (fixes Goldfish M2 & m2):
+ * - Rejects `..` segments in deny rules so traversal cannot inflate coverage (e.g. `/tmp/../..` -> `/`).
+ * - Rejects leading/trailing whitespace inside parentheses (e.g. `read_file( /opt/bot/data )`).
+ * - On POSIX (`platform !== "win32"`), backslashes `\` and `~\` are NOT path separators and are rejected.
+ * - Distinguishes recursive globs (double-star) from single-level trailing star (`shallow`) so a
+ *   single-level glob does not claim recursive directory coverage (e.g. `/proc/<pid>/environ` or
+ *   `data/memories/<slug>.md`) and no trailing glob claims coverage of a regular file anchored on itself.
+ */
+function parseAuditDenyPath(rawPath, homeDir = os.homedir(), platform = process.platform) {
+  if (typeof rawPath !== "string" || !rawPath || rawPath !== rawPath.trim()) return null;
+  let s = rawPath;
+  if (platform !== "win32" && s.includes("\\")) return null;
+  if (hasDotDotSegment(s, platform)) return null;
+
   const pathMod = platform === "win32" ? path.win32 : path.posix;
   if (s === "~") {
     s = homeDir;
-  } else if (s.startsWith("~/") || s.startsWith("~\\")) {
+  } else if (s.startsWith("~/") || (platform === "win32" && s.startsWith("~\\"))) {
     s = homeDir ? pathMod.join(homeDir, s.slice(2)) : "";
   }
-  if (!s) return "";
-  const rawSlash = s.replace(/\\/g, "/");
-  // Reject Windows UNC paths (`\\server\share` AND `//server/share`) so they never collapse to POSIX paths (fixes R7 m3)
+  if (!s) return null;
+
+  const rawSlash = platform === "win32" ? s.replace(/\\/g, "/") : s;
+  // Reject Windows UNC paths (`\\server\share` AND `//server/share`) so they never collapse to POSIX paths
   if (platform === "win32" && rawSlash.startsWith("//")) {
-    return "";
+    return null;
   }
-  // Strip trailing glob wildcards (`/*`, `/**`) for prefix comparisons while preserving root `/`
-  s = rawSlash.replace(/\/\*+$/, "");
-  if (s === "" && rawSlash.startsWith("/")) {
-    return "/";
+
+  let globKind = "exact";
+  let base = rawSlash;
+  if (/(?:\/\*\*)+(?:\/\*)?$/.test(base)) {
+    globKind = "recursive";
+    base = base.replace(/(?:\/\*\*)+(?:\/\*)?$/, "");
+  } else if (/\/\*$/.test(base)) {
+    globKind = "shallow";
+    base = base.replace(/\/\*$/, "");
   }
-  // Resolve `.` / `..` / `//` segments so path traversal cannot bypass protectedTargets or root checks (fixes Goldfish R4 M3)
-  if (/^[a-zA-Z]:/.test(s)) {
-    const drive = s.slice(0, 2);
-    const rest = s.slice(2) || "/";
-    const normRest = path.posix.normalize(rest.startsWith("/") ? rest : `/${rest}`);
-    s = `${drive}${normRest}`;
+  if (base === "" && rawSlash.startsWith("/")) {
+    return { path: "/", globKind };
+  }
+
+  let normalized;
+  if (platform === "win32" && /^[a-zA-Z]:/.test(base)) {
+    const drive = base.slice(0, 2);
+    const rest = base.slice(2) || "/";
+    if (!rest.startsWith("/")) return null;
+    const normRest = path.posix.normalize(rest);
+    normalized = `${drive}${normRest}`;
   } else {
-    s = path.posix.normalize(s);
+    normalized = path.posix.normalize(base);
   }
-  if (s === "/") return "/";
-  s = s.replace(/\/+$/, "");
-  if (!s && rawSlash.startsWith("/")) {
-    return "/";
+  if (normalized === "/") return { path: "/", globKind };
+  normalized = normalized.replace(/\/+$/, "");
+  if (!normalized && rawSlash.startsWith("/")) {
+    return { path: "/", globKind };
   }
-  return platform === "win32" ? s.toLowerCase() : s;
+  if (platform === "win32") normalized = normalized.toLowerCase();
+  return { path: normalized, globKind };
 }
 
-function auditPathCovers(rulePath, targetPath) {
-  if (!rulePath || !targetPath) return false;
+function normalizeAuditTargetPath(p, homeDir = os.homedir(), platform = process.platform) {
+  const s = String(p || "").trim();
+  if (!s) return "";
+  const parsed = parseAuditDenyPath(s, homeDir, platform);
+  return parsed && parsed.globKind === "exact" ? parsed.path : "";
+}
+
+function auditDenyEntryCovers(entry, targetPath, targetKind = "dir") {
+  if (!entry || !entry.path || !targetPath) return false;
+  const rulePath = entry.path;
+  if (entry.globKind === "shallow") {
+    // Single-level `/*` only covers direct children (not nested subdirs, and never a regular file with same name)
+    if (targetKind === "dir") return false;
+    if (rulePath === "/") {
+      return targetPath.startsWith("/") && !targetPath.slice(1).includes("/");
+    }
+    if (!targetPath.startsWith(rulePath + "/")) return false;
+    const rest = targetPath.slice(rulePath.length + 1);
+    return rest.length > 0 && !rest.includes("/");
+  }
+  if (entry.globKind === "recursive") {
+    if (rulePath === "/") return targetPath.startsWith("/");
+    // Regular file target `/a/.env` is NOT covered by `/a/.env/**` (only by a strict ancestor like `/a/**`)
+    if (targetKind === "file") {
+      return targetPath.startsWith(rulePath + "/");
+    }
+    return targetPath === rulePath || targetPath.startsWith(rulePath + "/");
+  }
+  // Exact directory or file prefix
   if (rulePath === "/") return targetPath.startsWith("/");
   return targetPath === rulePath || targetPath.startsWith(rulePath + "/");
-}
-
-function auditPathsOverlap(a, b) {
-  return auditPathCovers(a, b) || auditPathCovers(b, a);
 }
 
 /**
@@ -1171,89 +1228,68 @@ export const REGISTERED_QQBOT_MCP_TOOLS = Object.freeze([
   "web_fetch",
 ]);
 
-const SENSITIVE_HOME_REL_PATHS = Object.freeze([".ssh", ".bashrc", ".profile", ".config"]);
-const SAFE_TOOL_PERMISSIONS = new Set(["proceed-in-sandbox", "request-review", "strict"]);
-const EXEC_TOOLS = new Set(["run_command", "command", "terminal", "bash", "shell", "sh", "exec"]);
-const FILE_TOOLS = new Set(["read_file", "write_file", "edit_file"]);
-const RESTRICTED_BARE_TOOLS = new Set([...EXEC_TOOLS, ...FILE_TOOLS, "read_url", "mcp", "unsandboxed"]);
-const DANGEROUS_SHELL_BINARIES = new Set([
-  "bash",
-  "sh",
-  "zsh",
-  "dash",
-  "ksh",
-  "csh",
-  "fish",
-  "cmd",
-  "cmd.exe",
-  "powershell",
-  "pwsh",
-  "python",
-  "python3",
-  "node",
-  "perl",
-  "ruby",
-  "php",
-  "awk",
-  "env",
-  "xargs",
-  "find",
-  "sudo",
-  "su",
-  // Wrappers, launchers, containers & GTFOBins capable of spawning arbitrary commands (fixes R7 M1)
-  "timeout",
-  "nohup",
-  "nice",
-  "stdbuf",
-  "setsid",
-  "script",
-  "strace",
-  "ltrace",
-  "command",
-  "exec",
-  "eval",
-  "builtin",
-  "docker",
-  "podman",
-  "kubectl",
-  "make",
-  "gmake",
-  "vim",
-  "vi",
-  "nvim",
-  "tar",
-  "git",
+const SENSITIVE_HOME_TARGETS = Object.freeze([
+  { rel: ".gemini/config", kind: "dir" },
+  { rel: ".ssh", kind: "dir" },
+  { rel: ".bashrc", kind: "file" },
+  { rel: ".bash_profile", kind: "file" },
+  { rel: ".bash_login", kind: "file" },
+  { rel: ".profile", kind: "file" },
+  { rel: ".zshrc", kind: "file" },
+  { rel: ".config", kind: "dir" },
+  { rel: ".local", kind: "dir" },
 ]);
-
-const DANGEROUS_VERSIONED_CMD_RE =
-  /^(?:python\d*(?:\.\d+)*|pypy\d*|perl\d*(?:\.\d+)*|ruby\d*(?:\.\d+)*|php\d*(?:\.\d+)*|node(?:js)?\d*|deno|bun|lua\d*(?:\.\d+)*|tclsh\d*|wish\d*|busybox|toybox|nc|ncat|netcat|socat|curl|wget|ssh|scp|sftp|rsync|chmod|chown|ln|mount|umount|nsenter|unshare|chroot|pkexec|doas)$/;
-const SHELL_META_RE = /[;&|`$<>()\r\n]/;
-const SHELL_OBFUSCATION_RE = /["'\\]/;
-const GLOB_META_RE = /[*?[\]{}]/;
-
-function isWildcardOrRootArg(arg) {
-  const a = String(arg || "").trim().replace(/\\/g, "/");
-  if (!a || GLOB_META_RE.test(a)) return true;
-  if (a === ".*" || a === "/" || a === "~") return true;
-  if (/^[a-zA-Z]:\/?$/.test(a)) return true;
-  return false;
-}
+const RECOMMENDED_DENY_READ_URLS = Object.freeze([
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "0.0.0.0",
+  "169.254.169.254",
+  "metadata.google.internal",
+]);
+const SAFE_TOOL_PERMISSIONS = new Set(["proceed-in-sandbox", "request-review", "strict"]);
 
 function isAbsOrHomePath(raw, platform = process.platform) {
-  const p = String(raw || "").trim();
-  if (!p) return false;
-  if (platform === "win32" && (p.startsWith("\\\\") || p.startsWith("//"))) return false;
-  return p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p) || p === "~" || p.startsWith("~/") || p.startsWith("~\\");
+  if (typeof raw !== "string" || !raw || raw !== raw.trim()) return false;
+  if (platform === "win32") {
+    if (raw.startsWith("\\\\") || raw.startsWith("//")) return false;
+    return /^[A-Za-z]:[\\/]/.test(raw) || raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\");
+  }
+  if (raw.includes("\\")) return false;
+  return raw.startsWith("/") || raw === "~" || raw.startsWith("~/");
+}
+
+function normalizeReadUrlDenyTarget(rawArg) {
+  if (typeof rawArg !== "string" || !rawArg || rawArg !== rawArg.trim()) return "";
+  const lower = rawArg.toLowerCase();
+  if (lower === "*" || lower === "**") return "*";
+  // Strip host-wide path/port wildcards (`/*`, `/**`, `:*`) while refusing malformed wildcards like `[*]`, `*:*`
+  let target = lower.replace(/\/\*+$/, "").replace(/\/+$/, "").replace(/:\*$/, "");
+  if (!target || target.includes("*")) return "";
+  if (target.startsWith("[") && target.endsWith("]")) {
+    const inner = target.slice(1, -1);
+    if (net.isIP(inner) !== 6) return "";
+    target = inner;
+  }
+  if (net.isIP(target) === 6) {
+    try {
+      return new URL(`http://[${target}]/`).hostname.slice(1, -1);
+    } catch {
+      return target;
+    }
+  }
+  return target;
 }
 
 /**
- * Fail-closed audit of ~/.gemini/antigravity-cli/settings.json (fixes S2, M10, N3, Goldfish M3 & R3-1).
+ * Fail-closed audit of ~/.gemini/antigravity-cli/settings.json (fixes S2, M10, N3, R3-1, R4-1..R4-4 & Goldfish M1-M3/m1-m2).
  *
- * By default (`allowExtraRules=false`), `permissions.allow` is a STRICT allowlist permitting ONLY
- * exact `mcp(qqbot/<registered_tool>)` entries. When `allowExtraRules=true` (`AGY_SETTINGS_ALLOW_EXTRA=1`),
- * extra non-dangerous rules emit explicit `[WARN]` warnings while `unsandboxed(...)`, wildcards,
- * dangerous shell/interpreter commands, protected-path file rules, and unsafe `read_url` targets
- * remain hard-blocked.
+ * `permissions.allow` is an unconditional strict allowlist permitting ONLY exact
+ * `mcp(qqbot/<registered_tool>)` string entries (no escape hatch). Rejects non-string or
+ * non-array permission structures, `..` traversal in deny paths, POSIX backslashes, and
+ * non-covering file/shallow globs. Emits warnings if any registered `qqbot` tool is missing
+ * from `permissions.allow`, if Linux `read_file(/proc)` is absent, or if recommended
+ * loopback/cloud-metadata `read_url(...)` deny rules are omitted.
  */
 export function auditAgySettingsObject(
   settings,
@@ -1263,9 +1299,9 @@ export function auditAgySettingsObject(
     oauthTokenPath = "",
     agyCliHome = "",
     credentialsDir = "/run/credentials",
+    credentialsRequired = false,
     homeDir = os.homedir(),
     platform = process.platform,
-    allowExtraRules = false,
     allowedMcpTools = REGISTERED_QQBOT_MCP_TOOLS,
   } = {}
 ) {
@@ -1278,33 +1314,29 @@ export function auditAgySettingsObject(
   if (settings.enableTerminalSandbox !== true) {
     errors.push("agy settings.json must explicitly set enableTerminalSandbox=true.");
   }
-  const tp = String(settings.toolPermission || "").trim().toLowerCase();
-  if (!tp || !SAFE_TOOL_PERMISSIONS.has(tp)) {
+  if (typeof settings.toolPermission !== "string" || !SAFE_TOOL_PERMISSIONS.has(settings.toolPermission)) {
     errors.push(
-      `agy settings.json toolPermission="${settings.toolPermission ?? ""}" is not allowed (must be one of: proceed-in-sandbox, request-review, strict).`
+      `agy settings.json toolPermission=${JSON.stringify(settings.toolPermission)} is not allowed (must be an exact string: "proceed-in-sandbox", "request-review", or "strict").`
     );
+  }
+  if (!settings.permissions || typeof settings.permissions !== "object" || Array.isArray(settings.permissions)) {
+    errors.push("agy settings.json must contain a permissions object (fail-closed).");
+    return { errors, warnings };
   }
 
   const pathMod = platform === "win32" ? path.win32 : path.posix;
-  const cleanHomeDir = String(homeDir || "").trim();
+  const cleanHomeDir = typeof homeDir === "string" ? homeDir.trim() : "";
+  if (!cleanHomeDir) {
+    errors.push("Cannot audit mandatory sensitive home deny rules because homeDir is empty (fail-closed).");
+  }
   const sensitiveHomeTargets = cleanHomeDir
-    ? SENSITIVE_HOME_REL_PATHS.map((rel) => ({
+    ? SENSITIVE_HOME_TARGETS.map(({ rel, kind }) => ({
         rel,
+        kind,
         display: `~/${rel}`,
         fullPath: pathMod.join(cleanHomeDir, rel),
       }))
     : [];
-
-  const protectedTargets = [
-    dataDir,
-    envFile,
-    oauthTokenPath,
-    agyCliHome,
-    platform === "linux" ? credentialsDir : "",
-    ...sensitiveHomeTargets.map((t) => t.fullPath),
-  ]
-    .map((p) => normalizeAuditPath(p, cleanHomeDir, platform))
-    .filter(Boolean);
 
   const allowedAllowSet = new Set(
     [...(allowedMcpTools || REGISTERED_QQBOT_MCP_TOOLS)]
@@ -1313,178 +1345,177 @@ export function auditAgySettingsObject(
       .map((name) => `mcp(qqbot/${name})`)
   );
 
-  const allow = Array.isArray(settings.permissions?.allow) ? settings.permissions.allow.map(String) : [];
+  const rawAllow = settings.permissions.allow;
+  const allow = [];
+  if (rawAllow !== undefined) {
+    if (!Array.isArray(rawAllow)) {
+      errors.push("agy settings.json permissions.allow must be an array of strings (fail-closed).");
+    } else {
+      for (const item of rawAllow) {
+        if (typeof item !== "string") {
+          errors.push(`permissions.allow contains non-string entry (${JSON.stringify(item)}); only string rules are permitted.`);
+          continue;
+        }
+        allow.push(item);
+      }
+    }
+  }
+
+  const seenAllowedMcp = new Set();
   for (const rawRule of allow) {
     const rule = rawRule.trim();
     if (!rule) continue;
 
-    // Strict allowlist fast-path: exact `mcp(qqbot/<registered_tool>)`
     if (allowedAllowSet.has(rule)) {
+      seenAllowedMcp.add(rule);
       continue;
     }
 
-    // Hard-block rules that must NEVER pass (even under AGY_SETTINGS_ALLOW_EXTRA=1)
-    let hardBlockReason = "";
-    const parenIdx = rule.indexOf("(");
-    if (parenIdx === -1) {
-      const lower = rule.toLowerCase();
-      if (rule.includes("*") || GLOB_META_RE.test(rule) || RESTRICTED_BARE_TOOLS.has(lower)) {
-        hardBlockReason = `Dangerous unrestricted rule "${rule}" in permissions.allow is not permitted.`;
-      }
-    } else if (!rule.endsWith(")")) {
-      hardBlockReason = `Malformed rule "${rule}" in permissions.allow.`;
-    } else {
-      const tool = rule.slice(0, parenIdx).trim().toLowerCase();
-      const arg = rule.slice(parenIdx + 1, -1).trim();
-      if (tool === "unsandboxed") {
-        hardBlockReason = `Unsandboxed execution rule "${rule}" in permissions.allow is strictly forbidden (never permitted even with AGY_SETTINGS_ALLOW_EXTRA=1).`;
-      } else if (!arg || GLOB_META_RE.test(arg) || arg === ".*") {
-        hardBlockReason = `Dangerous wildcard/unrestricted rule "${rule}" in permissions.allow is not permitted.`;
-      } else if (EXEC_TOOLS.has(tool)) {
-        if (SHELL_META_RE.test(arg) || SHELL_OBFUSCATION_RE.test(arg)) {
-          hardBlockReason = `Dangerous shell metacharacter or quote/backslash obfuscation rule "${rule}" in permissions.allow is not permitted.`;
-        } else {
-          const normalizeCmdToken = (rawTok) =>
-            rawTok
-              .replace(/^.*[\\/]/, "")
-              .replace(/\.(?:exe|cmd|bat)$/i, "")
-              .toLowerCase();
-          const tokens = arg.split(/\s+/).filter(Boolean);
-          let foundExecutableToken = false;
-          for (const tok of tokens) {
-            if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-              const rhs = tok.slice(tok.indexOf("=") + 1);
-              const rhsBin = normalizeCmdToken(rhs);
-              if (rhsBin && (DANGEROUS_SHELL_BINARIES.has(rhsBin) || DANGEROUS_VERSIONED_CMD_RE.test(rhsBin))) {
-                hardBlockReason = `Dangerous shell/interpreter/wrapper command rule "${rule}" in permissions.allow is not permitted.`;
-                break;
-              }
-              continue;
-            }
-            foundExecutableToken = true;
-            const candidates = [tok];
-            const eqIdx = tok.indexOf("=");
-            if (eqIdx > 0 && tok.startsWith("-")) {
-              candidates.push(tok.slice(eqIdx + 1));
-            }
-            for (const cand of candidates) {
-              const bin = normalizeCmdToken(cand);
-              if (bin && (DANGEROUS_SHELL_BINARIES.has(bin) || DANGEROUS_VERSIONED_CMD_RE.test(bin))) {
-                hardBlockReason = `Dangerous shell/interpreter/wrapper command rule "${rule}" in permissions.allow is not permitted.`;
-                break;
-              }
-            }
-            if (hardBlockReason) break;
-          }
-          if (!hardBlockReason && !foundExecutableToken) {
-            hardBlockReason = `Dangerous shell/interpreter command rule "${rule}" in permissions.allow is not permitted.`;
-          }
-        }
-      } else if (FILE_TOOLS.has(tool)) {
-        const rawIsAbs = isAbsOrHomePath(arg, platform);
-        const normArg = normalizeAuditPath(arg, cleanHomeDir, platform);
-        if (isWildcardOrRootArg(arg) || isWildcardOrRootArg(normArg) || !normArg || normArg === "/") {
-          hardBlockReason = `Dangerous wildcard/root file rule "${rule}" in permissions.allow is not permitted.`;
-        } else if (!rawIsAbs) {
-          hardBlockReason = `Non-absolute file rule "${rule}" in permissions.allow is not permitted.`;
-        } else {
-          for (const prot of protectedTargets) {
-            if (auditPathsOverlap(normArg, prot)) {
-              hardBlockReason = `permissions.allow rule "${rule}" overlaps protected sensitive path (${prot}).`;
-              break;
-            }
-          }
-        }
-      } else if (tool === "read_url") {
-        const isHttpUrl = /^https?:\/\//i.test(arg);
-        if (!isHttpUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:[/?#]|$))/.test(arg)) {
-          hardBlockReason = `Dangerous non-http(s) read_url rule "${rule}" in permissions.allow is not permitted.`;
-        } else {
-          const candidateUrl = isHttpUrl ? arg : `https://${arg}`;
-          try {
-            assertSafePublicUrl(candidateUrl, { httpsOnly: false });
-          } catch (err) {
-            hardBlockReason = `Dangerous local/private/invalid read_url rule "${rule}" in permissions.allow is not permitted (${err?.message || "unsafe target"}).`;
-          }
-        }
-      }
-    }
-
-    if (hardBlockReason) {
-      errors.push(hardBlockReason);
-      continue;
-    }
-
-    if (!allowExtraRules) {
-      errors.push(
-        `permissions.allow rule "${rule}" is not in the strict mcp(qqbot/<registered_tool>) allowlist (remove it, or set AGY_SETTINGS_ALLOW_EXTRA=1 only if you explicitly accept the risk).`
-      );
-      continue;
-    }
-
-    warnings.push(
-      `[WARN] AGY_SETTINGS_ALLOW_EXTRA=1 allowed non-allowlisted permissions.allow rule "${rule}". Review carefully before running in untrusted groups.`
+    errors.push(
+      `permissions.allow rule "${rule}" is not permitted: only exact registered mcp(qqbot/<tool>) entries are allowed.`
     );
   }
 
-  const deny = Array.isArray(settings.permissions?.deny)
-    ? settings.permissions.deny.map((r) => String(r).trim()).filter(Boolean)
-    : [];
-  for (const rule of deny) {
-    const m = rule.match(/^(read_file|write_file)\((.+)\)$/);
-    if (m) {
-      const p = m[2].trim();
-      if (!isAbsOrHomePath(p, platform)) {
-        errors.push(`Non-absolute file permission rule "${rule}" is invalid under sandbox; use an absolute path or ~/ path.`);
+  const missingMcpTools = [...allowedAllowSet].filter((r) => !seenAllowedMcp.has(r));
+  if (missingMcpTools.length > 0) {
+    warnings.push(
+      `agy settings.json permissions.allow is missing ${missingMcpTools.length} registered qqbot MCP tool(s) (${missingMcpTools.join(", ")}); omitted tools will fail confirmation in headless mode.`
+    );
+  }
+
+  const rawDeny = settings.permissions.deny;
+  const deny = [];
+  if (rawDeny !== undefined) {
+    if (!Array.isArray(rawDeny)) {
+      errors.push("agy settings.json permissions.deny must be an array of strings (fail-closed).");
+    } else {
+      for (const item of rawDeny) {
+        if (typeof item !== "string") {
+          errors.push(`permissions.deny contains non-string entry (${JSON.stringify(item)}); only string rules are permitted.`);
+          continue;
+        }
+        const trimmed = item.trim();
+        if (trimmed) deny.push(trimmed);
       }
     }
   }
 
-  const hasActionCovering = (action, target) => {
+  const denyReadUrlTargets = new Set();
+  let denyAllReadUrls = false;
+  let denyAllReadFiles = false;
+  let denyAllWriteFiles = false;
+  const parsedDenyFileRules = { read_file: [], write_file: [] };
+
+  for (const rule of deny) {
+    if (rule === "read_url") {
+      denyAllReadUrls = true;
+      continue;
+    }
+    if (rule === "read_file") {
+      denyAllReadFiles = true;
+      continue;
+    }
+    if (rule === "write_file") {
+      denyAllWriteFiles = true;
+      continue;
+    }
+    const urlMatch = rule.match(/^read_url\((.+)\)$/);
+    if (urlMatch) {
+      const normUrl = normalizeReadUrlDenyTarget(urlMatch[1]);
+      if (normUrl === "*") denyAllReadUrls = true;
+      else if (normUrl) denyReadUrlTargets.add(normUrl);
+      continue;
+    }
+    const m = rule.match(/^(read_file|write_file)\((.+)\)$/);
+    if (m) {
+      const action = m[1];
+      const rawArg = m[2];
+      if (rawArg !== rawArg.trim()) {
+        errors.push(`Invalid whitespace inside file permission rule "${rule}"; remove spaces inside parentheses.`);
+        continue;
+      }
+      if (hasDotDotSegment(rawArg, platform)) {
+        errors.push(`Path traversal ("..") is not allowed in file permission deny rule "${rule}"; use a canonical absolute path.`);
+        continue;
+      }
+      if (!isAbsOrHomePath(rawArg, platform)) {
+        errors.push(`Non-absolute file permission rule "${rule}" is invalid under sandbox; use an absolute path or ~/ path.`);
+        continue;
+      }
+      const parsed = parseAuditDenyPath(rawArg, cleanHomeDir, platform);
+      if (parsed) {
+        parsedDenyFileRules[action].push(parsed);
+      }
+    }
+  }
+
+  const hasActionCovering = (action, target, targetKind = "dir") => {
     if (!target) return true;
-    const normTarget = normalizeAuditPath(target, cleanHomeDir, platform);
-    return deny.some((r) => {
-      const m = r.match(new RegExp(`^${action}\\((.+)\\)$`));
-      if (!m) return false;
-      const rulePath = normalizeAuditPath(m[1], cleanHomeDir, platform);
-      return auditPathCovers(rulePath, normTarget);
-    });
+    if (action === "read_file" && denyAllReadFiles) return true;
+    if (action === "write_file" && denyAllWriteFiles) return true;
+    const normTarget = normalizeAuditTargetPath(target, cleanHomeDir, platform);
+    if (!normTarget) return false;
+    return parsedDenyFileRules[action].some((entry) => auditDenyEntryCovers(entry, normTarget, targetKind));
   };
 
-  if (dataDir && !hasActionCovering("read_file", dataDir)) {
+  if (dataDir && !hasActionCovering("read_file", dataDir, "dir")) {
     errors.push(`agy settings.json permissions.deny must include read_file covering BOT_DATA_DIR (${dataDir}).`);
   }
-  if (dataDir && !hasActionCovering("write_file", dataDir)) {
+  if (dataDir && !hasActionCovering("write_file", dataDir, "dir")) {
     errors.push(`agy settings.json permissions.deny must include write_file covering BOT_DATA_DIR (${dataDir}).`);
   }
-  if (oauthTokenPath && !hasActionCovering("read_file", oauthTokenPath)) {
+  if (oauthTokenPath && !hasActionCovering("read_file", oauthTokenPath, "file")) {
     errors.push(`agy settings.json permissions.deny must include read_file covering OAuth token (${oauthTokenPath}).`);
   }
-  if (envFile && !hasActionCovering("read_file", envFile)) {
+  if (envFile && !hasActionCovering("read_file", envFile, "file")) {
     errors.push(`agy settings.json permissions.deny must include read_file covering ENV_FILE (${envFile}).`);
   }
-  if (envFile && !hasActionCovering("write_file", envFile)) {
+  if (envFile && !hasActionCovering("write_file", envFile, "file")) {
     errors.push(`agy settings.json permissions.deny must include write_file covering ENV_FILE (${envFile}).`);
   }
-  if (agyCliHome && !hasActionCovering("write_file", agyCliHome)) {
+  if (agyCliHome && !hasActionCovering("read_file", agyCliHome, "dir")) {
+    errors.push(
+      `agy settings.json permissions.deny must include read_file covering ${agyCliHome} (protects saved MCP Bearer headers and cross-channel brain/).`
+    );
+  }
+  if (agyCliHome && !hasActionCovering("write_file", agyCliHome, "dir")) {
     errors.push(
       `agy settings.json permissions.deny must include write_file covering ${agyCliHome} (prevents self-editing settings.json/MCP config).`
     );
   }
   for (const target of sensitiveHomeTargets) {
-    if (!hasActionCovering("read_file", target.fullPath)) {
+    if (!hasActionCovering("read_file", target.fullPath, target.kind)) {
       errors.push(
         `agy settings.json permissions.deny must include read_file covering ${target.display} (${target.fullPath}).`
       );
     }
-    if (!hasActionCovering("write_file", target.fullPath)) {
+    if (!hasActionCovering("write_file", target.fullPath, target.kind)) {
       errors.push(
         `agy settings.json permissions.deny must include write_file covering ${target.display} (${target.fullPath}).`
       );
     }
   }
-  if (platform === "linux" && credentialsDir && !hasActionCovering("read_file", credentialsDir)) {
-    warnings.push(`agy settings.json permissions.deny should include read_file(${credentialsDir}) when using systemd LoadCredential.`);
+  if (platform === "linux" && !hasActionCovering("read_file", "/proc", "dir")) {
+    warnings.push(
+      "agy settings.json permissions.deny should include read_file(/proc) on Linux to prevent reading /proc/<pid>/environ."
+    );
+  }
+  if (!denyAllReadUrls) {
+    const missingReadUrls = RECOMMENDED_DENY_READ_URLS.filter((h) => !denyReadUrlTargets.has(h));
+    if (missingReadUrls.length > 0) {
+      warnings.push(
+        `agy settings.json permissions.deny should include loopback/metadata read_url rules (${missingReadUrls.map((h) => `read_url(${h})`).join(", ")}).`
+      );
+    }
+  }
+  if (platform === "linux" && credentialsDir && !hasActionCovering("read_file", credentialsDir, "dir")) {
+    if (credentialsRequired) {
+      errors.push(
+        `agy settings.json permissions.deny must include read_file covering active CREDENTIALS_DIRECTORY (${credentialsDir}).`
+      );
+    } else {
+      warnings.push(`agy settings.json permissions.deny should include read_file(${credentialsDir}) when using systemd LoadCredential.`);
+    }
   }
   return { errors, warnings };
 }

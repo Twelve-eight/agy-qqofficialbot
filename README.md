@@ -2,13 +2,13 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.0-339933.svg)](https://nodejs.org/)
-[![Antigravity Plugin](https://img.shields.io/badge/Antigravity_Plugin-v1.2.1-1D4ED8.svg)](plugin.json)
+[![Antigravity Plugin](https://img.shields.io/badge/Antigravity_Plugin-v1.2.2-1D4ED8.svg)](plugin.json)
 
 将官方 **Google Antigravity CLI (`agy`)** 桥接到 **腾讯 QQ 官方机器人（`@tencent-connect/qqbot-nodejs`）** 的沙箱化 MCP 桥接服务，默认按频道隔离、Fail-Closed 访问控制、严格白名单配置预检、文件投递防 `E2BIG`、全工具鉴权与 SSRF 防护。
 
 > **Sandboxed MCP bridge for Google Antigravity (`agy`) ↔ Tencent QQ Official Bot** · [English Documentation](README.en.md) · [Plugin Manifest](plugin.json) · [Setup Skill](skills/agy-qqofficialbot-setup/SKILL.md)
 >
-> **Antigravity Plugin 兼容加载**：仓库根目录提供官方标准 `plugin.json`、`assets/logo.svg` 与运维部署技能 `skills/agy-qqofficialbot-setup/SKILL.md`（不内置 `agents/` 自定义代理，保持 1× 标准配额）。可直接将本仓库作为本地 Antigravity Plugin 目录加载（如软链或克隆至 `~/.gemini/config/plugins/agy-qqofficialbot`），在对话中获得部署、沙箱审计与升级排错引导。
+> **Antigravity Plugin（仅面向运维个人开发用户）**：仓库根目录提供官方标准 `plugin.json`、`assets/logo.svg` 与运维部署技能 `skills/agy-qqofficialbot-setup/SKILL.md`（不内置 `agents/` 自定义代理，保持 1× 标准配额）。请在你**个人开发 OS 用户**下通过官方 CLI 从干净源安装：`agy plugin install https://github.com/Twelve-eight/agy-qqofficialbot`（或单独克隆一份**不含 `.env` 与 `data/` 的干净目录**后执行 `agy plugin validate --strict <clean-dir> && agy plugin install <clean-dir>`）。**切勿对包含 `.env`/`data/`/`workspace/` 的运行中部署目录执行 `agy plugin install` 或软链至 `~/.gemini/config/plugins/`**；运行无头机器人的专用 OS 用户（如 `qqbot`）无需也不要安装此插件。
 
 ## 核心特性
 
@@ -37,14 +37,14 @@
   - `ALLOWED_GROUPS` 留空且未显式设置 `ALLOW_ALL_GROUPS=1` 时默认拒绝所有群聊；支持 `BLOCKED_OPENIDS` 与按 `(频道, 发送者)` 入站限流（默认 15s 冷却 / 20 次/小时，管理员豁免；对直接 `@`/私聊触发消息在下载附件与写入历史之前生效，未 `@` 群附件下载另受轻量每分钟频控保护）。
   - **`OWNER_OPENIDS` 仅直接比对原始 QQ 事件 ID**，永不信任可合并的 `person.identities`；管理员身份禁止参与 `/link` 合并；新增 `/myid` 便于首次部署获取本人原始 ID。
   - `/link` 改为**私聊生成 → 群聊消费**单向流程（群聊禁止明文发出绑定码），升级为 8 位 40-bit 高熵字符码（90 秒有效、用完即废、按发送者每小时限 5 次失败、误输格式亦被命令层拦截不落入 LLM/历史）；若在群内误未 `@机器人` 发出或被限流，码将自动作废并向创建者私聊告警，绑定成功后亦向创建者私聊发确认。
-  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、`permissions.allow` **严格白名单仅放行已注册的 11 个 `mcp(qqbot/<tool>)`**、强制校验 `BOT_DATA_DIR`/`ENV_FILE`/`antigravity-oauth-token`/`AGY_CLI_HOME` 及 `~/.ssh`/`~/.bashrc`/`~/.profile`/`~/.config` 的 `permissions.deny` 覆盖；仅在显式配置 `AGY_SETTINGS_ALLOW_EXTRA=1` 时对非危险额外 `allow` 规则降级为 `[WARN]` 放行，而 `unsandboxed(...)`/通配/高危命令/受保护路径写入始终硬拦截），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
+  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、`permissions.allow` **无条件严格白名单仅放行已注册的 11 个 `mcp(qqbot/<tool>)`**、强制校验 `BOT_DATA_DIR`/`ENV_FILE`/`antigravity-oauth-token`/`AGY_CLI_HOME` 及 `~/.gemini/config`/`~/.ssh`/`~/.bashrc`/`~/.bash_profile`/`~/.bash_login`/`~/.profile`/`~/.zshrc`/`~/.config`/`~/.local` 的 `permissions.deny` 覆盖；缺失任一已注册 MCP 工具、Linux `read_file(/proc)` 或回环/元数据 `read_url(...)` 规则时显式打印 `[SANDBOX AUDIT WARN]` 告警），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
 
 ## 安全边界说明（重要）
 
 请务必理解本桥接层的实际隔离边界，按威胁模型选择部署方式：
 
 1. **终端沙箱依赖宿主机内核支持**：`agy --sandbox` 在 Linux 上依赖非特权 user namespace；若容器/内核禁用了 user namespace，`--sandbox` 会静默退化。本桥默认启用 `SANDBOX_PREFLIGHT=1`（可按需拆分为 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`，外部容器隔离 userns 时优先设 `SANDBOX_PREFLIGHT_USERNS=0` 以保留 `settings.json` 审计）并 Fail-Closed；另提供 `npm run probe:sandbox` 做带真 `execve` `/proc/$PPID/environ` canary、`BOT_DATA_DIR` canary 与 `.turns/` 正向读取对照的实机探针验证（**请注意该 LLM 探针的固有边界**：canary 未泄露与 `.turns/` 正向读取由宿主机直接实测有效，但各项检查的“已阻止 / blocked”结论由模型自报，不能替代内核 userns 与 `settings.json` 硬预检）。
-2. **内置文件工具与单 UID 共享 `agy` 的边界**：`agy` 的 `read_file`/`write_file`/`read_url` 由 `~/.gemini/antigravity-cli/settings.json` 的绝对路径 `permissions.deny` 管理，不受 OS 终端沙箱约束（参见 [config/agy-settings.example.json](config/agy-settings.example.json)，已包含对 `BOT_DATA_DIR`、`/run/credentials`、`~/.gemini/antigravity-cli` 等的读写拒止）。在**单 OS 用户共享同一 `agy` 安装**的部署下，`SESSION_SCOPE=channel` 隔离了会话上下文、MCP 频道授权、工作区外长期记忆（`DATA_DIR/memories/`）、工作区外历史档案（`DATA_DIR/history/`）以及各自 `cwd`，但**无法在 OS 层阻止模型内置 `read_file` 越过 `cwd` 读取同级 `workspace/channels/` 下其他频道的入站附件、表情包（`stickers/`）、生图产物（`generated/`）及进行中轮次的瞬时 `.turns/prompt-*.txt`**；若存在高对抗多租户需求，请为高/低信任群部署独立容器或独立 OS 用户。
+2. **内置文件工具与单 UID 共享 `agy` 的边界**：`agy` 的 `read_file`/`write_file`/`read_url` 由 `~/.gemini/antigravity-cli/settings.json` 的绝对路径 `permissions.deny` 管理，不受 OS 终端沙箱约束（参见 [config/agy-settings.example.json](config/agy-settings.example.json)，已包含对 `BOT_DATA_DIR`、`/run/credentials`、`~/.gemini/antigravity-cli`、`~/.gemini/config` 及 shell/PATH 敏感目录的读写拒止）。在**单 OS 用户共享同一 `agy` 安装**的部署下，`SESSION_SCOPE=channel` 隔离了会话上下文、MCP 频道授权、工作区外长期记忆（`DATA_DIR/memories/`）、工作区外历史档案（`DATA_DIR/history/`）以及各自 `cwd`，但**无法在 OS 层阻止模型内置 `read_file` 越过 `cwd` 读取同级 `workspace/channels/` 下其他频道的入站附件、表情包（`stickers/`）、生图产物（`generated/`）及进行中轮次的瞬时 `.turns/prompt-*.txt`**；若存在高对抗多租户需求，请为高/低信任群部署独立容器或独立 OS 用户。
 3. **全局串行运行器为共享资源**：虽然会话上下文按频道隔离，但单个桥进程与底层 `agy` 账号配额仍是全局串行共享资源；任意被允许群里的成员都可能占用轮次时间与配额，入站限流（`INBOUND_MIN_INTERVAL_SEC` / `INBOUND_MAX_PER_HOUR`）仅用于压低速率而非租户级配额硬隔离。
 4. **防误发护栏 vs 硬隔离**：`qq_send_image` / `qq_send_file` 对工作区内 `.turns/` 等文件的阻断属于**防误发护栏**；真正需保密的数据（`.env`、OAuth token、`BOT_DATA_DIR/history`、`BOT_DATA_DIR/memories`）已全部移出模型工作目录，并配合绝对路径 `deny`、systemd 硬化与 `LoadCredential=` 隔离。
 5. **代理模式与 IP 钉死的 SSRF 边界**：配置 `AGY_PROXY` 时，直连 `--resolve` 钉死 IP 无法覆盖代理侧 DNS 解析，请在代理服务侧同步封禁回环/私网出口；入站附件与外部生图 URL 下载通过 `src/pinned-fetch.mjs` 实现兼容 Node ≥20（`autoSelectFamily` / `{ all: true }`）的原生 `lookup` IP 钉死并逐跳重校验重定向。
@@ -123,8 +123,8 @@ cp config/system-prompt.example.txt data/system-prompt.txt
 
 1. 参考 [config/agy-settings.example.json](config/agy-settings.example.json) 配置 `~/.gemini/antigravity-cli/settings.json`：
    - 保持 `enableTerminalSandbox: true`、`toolPermission: "proceed-in-sandbox"`；
-   - `permissions.allow` 默认仅允许精确列出的 11 个 `mcp(qqbot/<tool>)`（如需额外非危险规则须显式设 `AGY_SETTINGS_ALLOW_EXTRA=1`，且 `unsandboxed(...)`/通配/受保护路径写入永不放行）；
-   - 将示例中的 `permissions.deny` 替换为本机真实绝对路径（或 `~/` 路径），覆盖 `.env`、`BOT_DATA_DIR`、`antigravity-oauth-token`、`~/.gemini/antigravity-cli`、`~/.ssh`、`~/.bashrc`、`~/.profile`、`~/.config`、`/proc` 及回环/元数据 URL。
+   - `permissions.allow` 无条件严格白名单，仅允许精确列出的 11 个 `mcp(qqbot/<tool>)`（缺失任一工具会打印 `[SANDBOX AUDIT WARN]` 告警，避免无头模式下工具静默因确认失败）；
+   - 将示例中的 `permissions.deny` 替换为本机真实绝对路径（或 `~/` 路径），强制覆盖 `.env`、`BOT_DATA_DIR`、`antigravity-oauth-token`、`~/.gemini/antigravity-cli`、`~/.gemini/config`、`~/.ssh`、`~/.bashrc`、`~/.bash_profile`、`~/.bash_login`、`~/.profile`、`~/.zshrc`、`~/.config`、`~/.local`，并保留 `/proc`（Linux）及回环/元数据 `read_url(...)` 拒止规则（缺失时触发告警）。
 2. 先生成或设置 `MCP_AUTH_TOKEN`（首次启动会自动生成 `0600` 的 `data/mcp-auth.token`），再以实际运行用户注册带 Bearer 头的本地 MCP 服务：
    ```bash
    # agy 1.5.x 要求 --type 与 --header 位于 <name> 之前，脚本已按正确顺序封装

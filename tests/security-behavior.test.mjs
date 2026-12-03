@@ -277,21 +277,38 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
 
   const allValidMcpAllows = REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`);
   const fullSafeDeny = [
+    "read_url(localhost)",
+    "read_url(127.0.0.1)",
+    "read_url(::1)",
+    "read_url(0.0.0.0)",
+    "read_url(169.254.169.254)",
+    "read_url(metadata.google.internal)",
     "read_file(/opt/bot/data)",
     "write_file(/opt/bot/data)",
     "read_file(/opt/bot/.env)",
     "write_file(/opt/bot/.env)",
     "read_file(/home/u/.gemini/antigravity-cli)",
     "write_file(/home/u/.gemini/antigravity-cli)",
+    "read_file(/home/u/.gemini/config)",
+    "write_file(/home/u/.gemini/config)",
     "read_file(/home/u/.ssh)",
     "write_file(/home/u/.ssh)",
     "read_file(/home/u/.bashrc)",
     "write_file(/home/u/.bashrc)",
+    "read_file(/home/u/.bash_profile)",
+    "write_file(/home/u/.bash_profile)",
+    "read_file(/home/u/.bash_login)",
+    "write_file(/home/u/.bash_login)",
     "read_file(/home/u/.profile)",
     "write_file(/home/u/.profile)",
+    "read_file(/home/u/.zshrc)",
+    "write_file(/home/u/.zshrc)",
     "read_file(/home/u/.config)",
     "write_file(/home/u/.config)",
+    "read_file(/home/u/.local)",
+    "write_file(/home/u/.local)",
     "read_file(/run/credentials)",
+    "read_file(/proc)",
   ];
   const baseSafeSettings = {
     enableTerminalSandbox: true,
@@ -320,28 +337,43 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     auditAgySettingsObject({ ...baseSafeSettings, toolPermission: "strict" }, auditOpts).errors.length,
     0
   );
-  // Tilde (`~/`) deny syntax and whitespace-padded deny entries must be accepted & normalized cleanly (R3-1 & R7 m3)
+  // Tilde (`~/`) deny syntax, parent `~/.gemini` coverage, and whitespace-padded deny entries must pass cleanly
   const tildeDenyPass = auditAgySettingsObject(
     {
       ...baseSafeSettings,
       permissions: {
         allow: allValidMcpAllows,
         deny: [
+          "read_url(localhost/*)",
+          "read_url(127.0.0.1:*)",
+          "read_url([::1])",
+          "read_url(0.0.0.0)",
+          "read_url(169.254.169.254)",
+          "read_url(metadata.google.internal)",
           "  read_file(/opt/bot/data)  ",
           "  write_file(/opt/bot/data)  ",
           "read_file(/opt/bot/.env)",
           "write_file(/opt/bot/.env)",
-          "read_file(~/.gemini/antigravity-cli)",
-          "write_file(~/.gemini/antigravity-cli)",
+          "read_file(~/.gemini)",
+          "write_file(~/.gemini)",
           "read_file(~/.ssh)",
           "write_file(~/.ssh)",
           "read_file(~/.bashrc)",
           "write_file(~/.bashrc)",
+          "read_file(~/.bash_profile)",
+          "write_file(~/.bash_profile)",
+          "read_file(~/.bash_login)",
+          "write_file(~/.bash_login)",
           "read_file(~/.profile)",
           "write_file(~/.profile)",
+          "read_file(~/.zshrc)",
+          "write_file(~/.zshrc)",
           "read_file(~/.config)",
           "write_file(~/.config)",
+          "read_file(~/.local)",
+          "write_file(~/.local)",
           "read_file(/run/credentials)",
+          "read_file(/proc/**)",
         ],
       },
     },
@@ -350,41 +382,66 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
   assert.deepEqual(tildeDenyPass.errors, []);
   assert.deepEqual(tildeDenyPass.warnings, []);
 
-  // Root `/` and glob `/*` deny rules must be recognized without false positives
+  // Root `/`, bare `read_file`/`write_file`, and recursive `/**` / `/**/*` deny rules must pass without false positives
   assert.equal(
     auditAgySettingsObject(
       {
         ...baseSafeSettings,
         permissions: {
-          allow: ["mcp(qqbot/qq_send_text)"],
-          deny: ["read_file(/)", "write_file(/)"],
+          allow: allValidMcpAllows,
+          deny: ["read_url(*)", "read_file(/)", "write_file(/)"],
         },
       },
       auditOpts
     ).errors.length,
     0
   );
+  assert.deepEqual(
+    auditAgySettingsObject(
+      {
+        ...baseSafeSettings,
+        permissions: {
+          allow: allValidMcpAllows,
+          deny: ["read_url", "read_file", "write_file"],
+        },
+      },
+      auditOpts
+    ),
+    { errors: [], warnings: [] }
+  );
   assert.equal(
     auditAgySettingsObject(
       {
         ...baseSafeSettings,
         permissions: {
-          allow: ["mcp(qqbot/qq_send_text)"],
+          allow: allValidMcpAllows,
           deny: [
-            "read_file(/opt/bot/data/*)",
+            "read_url(*)",
+            "read_file(/opt/bot/data/**/*)",
             "write_file(/opt/bot/data/**)",
             "read_file(/opt/bot/.env)",
             "write_file(/opt/bot/.env)",
             "read_file(/home/u/.gemini/antigravity-cli/**)",
-            "write_file(/home/u/.gemini/antigravity-cli)",
-            "read_file(/home/u/.ssh/*)",
+            "write_file(/home/u/.gemini/antigravity-cli/**)",
+            "read_file(/home/u/.gemini/config/**)",
+            "write_file(/home/u/.gemini/config/**/*)",
+            "read_file(/home/u/.ssh/**)",
             "write_file(/home/u/.ssh/**)",
             "read_file(/home/u/.bashrc)",
             "write_file(/home/u/.bashrc)",
+            "read_file(/home/u/.bash_profile)",
+            "write_file(/home/u/.bash_profile)",
+            "read_file(/home/u/.bash_login)",
+            "write_file(/home/u/.bash_login)",
             "read_file(/home/u/.profile)",
             "write_file(/home/u/.profile)",
+            "read_file(/home/u/.zshrc)",
+            "write_file(/home/u/.zshrc)",
             "read_file(/home/u/.config/**)",
-            "write_file(/home/u/.config/*)",
+            "write_file(/home/u/.config/**)",
+            "read_file(/home/u/.local/**)",
+            "write_file(/home/u/.local/**)",
+            "read_file(/proc/**)",
           ],
         },
       },
@@ -406,6 +463,10 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "mcp(qqbot/*)",
     "mcp(qqbot/unknown_tool)",
     "mcp(other/qq_send_text)",
+    "mcp(qqbot/mw )",
+    "mcp(qqbot/??)",
+    "mcp(qqbot/{mw,web_fetch})",
+    "mcp(qqbot/[a-z])",
     "read_url(*)",
     "read_url(https://docs.example.com/guide)",
     "unsandboxed(bash)",
@@ -416,6 +477,14 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "run_command((*) )",
     "command(*)",
     "command(npm run build)",
+    // R4-2: ALL extra commands & protected-path writes unconditionally rejected (escape hatch removed)
+    "command(npm test)",
+    "command(ls)",
+    "command(npx foo)",
+    "command(less x)",
+    "command(man x)",
+    "command(more x)",
+    "command(nano x)",
     "command(make)",
     "command(git)",
     "command(git -c core.sshCommand=x fetch)",
@@ -423,17 +492,23 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "command(tar)",
     "command(cp)",
     "command(vim)",
+    'command(ba"s"h)',
+    "command(pyth\\on3)",
+    "command(timeout 10 bash)",
     "bash(*)",
     "write_file(*)",
     "write_file(/home/u/.ssh)",
     "write_file(/home/u/.bashrc)",
+    "write_file(~/.bash_profile)",
+    "write_file(~/.zshrc)",
+    "write_file(~/.local/bin)",
     "write_file(/home/u/.config/systemd/user)",
+    "read_file(~/.gemini/config)",
     "foo(bar)",
     "read_file(/)",
     "read_file(/etc/*)",
     "read_file(/opt/bot/data)",
     "write_file(/home/u/.gemini/antigravity-cli)",
-    // Audit R4 M3: `..` path traversal, root collapse, relative paths, and loopback/metadata read_url
     "read_file(/opt/bot/workspace/../data)",
     "write_file(/home/u/.gemini/sub/../antigravity-cli)",
     "read_file(/opt/bot/workspace/../../..)",
@@ -443,7 +518,6 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "read_url([::1])",
     "read_url(localhost:18791)",
     "read_url(file:///etc/passwd)",
-    // Audit R5 M2: single-slash file: URI, quoted/env/versioned/metachar shell, non-* globs, drive-relative path
     "read_url(file:/etc/passwd)",
     'run_command("bash" -c id)',
     "run_command(FOO=1 bash -c id)",
@@ -453,75 +527,229 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "read_file(/opt/bot/[d]ata)",
     "read_file(C:foo)",
   ]) {
+    // Unconditionally rejected EVEN if a legacy caller passes allowExtraRules: true (R4-2)
     const res = auditAgySettingsObject(
       { ...baseSafeSettings, permissions: { ...baseSafeSettings.permissions, allow: [badAllow] } },
-      auditOpts
-    );
-    assert.ok(res.errors.length > 0, `permissions.allow rule "${badAllow}" must be rejected in default strict allowlist mode`);
-  }
-
-  // R3-1: AGY_SETTINGS_ALLOW_EXTRA=1 (allowExtraRules: true) warns on extra non-dangerous rules,
-  // while ALWAYS hard-blocking unsandboxed(...), wildcards, dangerous shell cmds & protected-path file writes
-  const extraOkRes = auditAgySettingsObject(
-    {
-      ...baseSafeSettings,
-      permissions: {
-        ...baseSafeSettings.permissions,
-        allow: ["mcp(qqbot/qq_send_text)", "read_url(https://docs.example.com/guide)", "command(npm run build)", "foo(bar)"],
-      },
-    },
-    { ...auditOpts, allowExtraRules: true }
-  );
-  assert.deepEqual(extraOkRes.errors, []);
-  assert.equal(extraOkRes.warnings.length, 3);
-  assert.ok(extraOkRes.warnings.every((w) => w.includes("[WARN]") && w.includes("AGY_SETTINGS_ALLOW_EXTRA=1")));
-
-  for (const alwaysBlocked of [
-    "unsandboxed(bash)",
-    "unsandboxed(npm test)",
-    "*",
-    "mcp(*)",
-    "mcp(qqbot/*)",
-    // R7 M1: glob metacharacters (`?`, `{...}`, `[...]`) in allow args
-    "mcp(qqbot/??)",
-    "mcp(qqbot/{mw,web_fetch})",
-    "mcp(qqbot/[a-z])",
-    // R7 M1: quote/backslash shell obfuscation, multi-token wrappers & GTFOBins binaries
-    "run_command(bash)",
-    'command(ba"s"h)',
-    "command(pyth\\on3)",
-    'command(p"o"wershell)',
-    'command(A="1 2" bash)',
-    "command(timeout 10 bash)",
-    "command(nohup sh)",
-    "command(nice -n 5 python3)",
-    "command(stdbuf -oL id)",
-    "command(setsid sh)",
-    "command(script -q /dev/null)",
-    "command(strace ls)",
-    "command(command ls)",
-    "command(exec ls)",
-    "command(docker run alpine)",
-    "command(podman run alpine)",
-    "command(kubectl exec pod)",
-    "command(tar --checkpoint=1 --checkpoint-action=exec=sh)",
-    "command(git -c core.sshCommand=x fetch)",
-    "command(make)",
-    "command(vim)",
-    "command(vi)",
-    "write_file(/home/u/.ssh)",
-    "write_file(/home/u/.bashrc)",
-    "write_file(/home/u/.config/systemd/user)",
-  ]) {
-    const res = auditAgySettingsObject(
-      { ...baseSafeSettings, permissions: { ...baseSafeSettings.permissions, allow: [alwaysBlocked] } },
       { ...auditOpts, allowExtraRules: true }
     );
     assert.ok(
       res.errors.length > 0,
-      `rule "${alwaysBlocked}" MUST stay hard-blocked even when AGY_SETTINGS_ALLOW_EXTRA=1`
+      `permissions.allow rule "${badAllow}" must be unconditionally rejected`
     );
   }
+
+  // R4-4 + Goldfish M1-M3 / m1-m2: type validation, deny traversal/glob/backslash/read_url/AGY_CLI_HOME/CREDENTIALS_DIRECTORY
+  // M1: nested arrays & non-array permissions.allow/deny MUST fail closed (never coerce via String())
+  const nestedArrayBypass = auditAgySettingsObject(
+    {
+      enableTerminalSandbox: true,
+      toolPermission: ["proceed-in-sandbox"],
+      permissions: {
+        allow: allValidMcpAllows.map((r) => [[r]]),
+        deny: [["read_url(*)"], ["read_file(/)"], ["write_file(/)"]],
+      },
+    },
+    auditOpts
+  );
+  assert.ok(nestedArrayBypass.errors.length >= 3, "nested array JSON coercion must fail closed");
+  const nonArrayAllow = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: "*", deny: fullSafeDeny } },
+    auditOpts
+  );
+  assert.ok(nonArrayAllow.errors.some((e) => e.includes("permissions.allow must be an array")));
+  const nonArrayDeny = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: "read_file(/)" } },
+    auditOpts
+  );
+  assert.ok(nonArrayDeny.errors.some((e) => e.includes("permissions.deny must be an array")));
+
+  // M2: `..` traversal in deny, `/*` shallow dir glob, `file/*` on regular files, POSIX backslashes, and inner whitespace
+  const dotDotDeny = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: ["read_url(*)", "read_file(/tmp/../..)", "write_file(/tmp/../..)"] } },
+    auditOpts
+  );
+  assert.ok(dotDotDeny.errors.some((e) => e.includes('Path traversal ("..")')), "`..` in deny must fail closed");
+
+  const fileGlobDeny = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: fullSafeDeny.map((r) => (r === "read_file(/opt/bot/.env)" ? "read_file(/opt/bot/.env/*)" : r)),
+      },
+    },
+    auditOpts
+  );
+  assert.ok(fileGlobDeny.errors.some((e) => e.includes("ENV_FILE")), "regular file `/*` glob must NOT cover the file itself");
+
+  const shallowDirGlobDeny = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: fullSafeDeny.map((r) => (r === "read_file(/opt/bot/data)" ? "read_file(/opt/bot/data/*)" : r)),
+      },
+    },
+    auditOpts
+  );
+  assert.ok(shallowDirGlobDeny.errors.some((e) => e.includes("BOT_DATA_DIR")), "shallow `/*` must NOT claim recursive directory coverage");
+
+  const posixBackslashDeny = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: fullSafeDeny.map((r) => (r === "read_file(/opt/bot/data)" ? "read_file(/opt/bot\\data)" : r)),
+      },
+    },
+    auditOpts
+  );
+  assert.ok(posixBackslashDeny.errors.length > 0, "POSIX deny rule with backslash must be rejected");
+
+  const innerSpaceDeny = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: fullSafeDeny.map((r) => (r === "read_file(/opt/bot/data)" ? "read_file( /opt/bot/data )" : r)),
+      },
+    },
+    auditOpts
+  );
+  assert.ok(innerSpaceDeny.errors.some((e) => e.includes("Invalid whitespace")), "inner whitespace inside parens must fail closed");
+
+  const upperPaddedTp = auditAgySettingsObject(
+    { ...baseSafeSettings, toolPermission: "  PROCEED-IN-SANDBOX  " },
+    auditOpts
+  );
+  assert.ok(upperPaddedTp.errors.some((e) => e.includes("toolPermission")), "padded/uppercase toolPermission must fail closed");
+
+  const emptyHomeAudit = auditAgySettingsObject(baseSafeSettings, { ...auditOpts, homeDir: "" });
+  assert.ok(emptyHomeAudit.errors.some((e) => e.includes("homeDir is empty")), "empty homeDir must fail closed");
+
+  // M3: missing read_file(agyCliHome) MUST fail closed even when read_file(oauthTokenPath) is present
+  const onlyOauthReadDeny = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: [
+          ...fullSafeDeny.filter((r) => r !== "read_file(/home/u/.gemini/antigravity-cli)"),
+          "read_file(/home/u/.gemini/antigravity-cli/antigravity-oauth-token)",
+        ],
+      },
+    },
+    auditOpts
+  );
+  assert.ok(
+    onlyOauthReadDeny.errors.some((e) => e.includes("read_file") && e.includes("antigravity-cli")),
+    "missing read_file(AGY_CLI_HOME) must fail closed"
+  );
+
+  // m1: malformed read_url([*]) / case mismatch READ_URL must not suppress warnings; expanded IPv6 0:0:0:0:0:0:0:1 normalizes to ::1
+  const malformedReadUrlAudit = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: [...fullSafeDeny.filter((r) => !r.startsWith("read_url(")), "read_url([*])", "READ_URL"],
+      },
+    },
+    auditOpts
+  );
+  assert.ok(
+    malformedReadUrlAudit.warnings.some((w) => w.includes("read_url(localhost)")),
+    "malformed read_url([*]) and uppercase READ_URL must not suppress read_url warnings"
+  );
+
+  const expandedIpv6Audit = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: fullSafeDeny.map((r) => (r === "read_url(::1)" ? "read_url([0:0:0:0:0:0:0:1])" : r)),
+      },
+    },
+    auditOpts
+  );
+  assert.deepEqual(expandedIpv6Audit, { errors: [], warnings: [] });
+
+  // m2: active CREDENTIALS_DIRECTORY upgrades missing read_file(credentialsDir) to error
+  const activeCredMissing = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: fullSafeDeny.filter((r) => r !== "read_file(/run/credentials)"),
+      },
+    },
+    { ...auditOpts, credentialsDir: "/run/credentials/agy.service", credentialsRequired: true }
+  );
+  assert.ok(
+    activeCredMissing.errors.some((e) => e.includes("active CREDENTIALS_DIRECTORY")),
+    "missing read_file(CREDENTIALS_DIRECTORY) must fail closed when LoadCredential is active"
+  );
+
+  // R4-4: Missing registered MCP tools, /proc (Linux), or loopback/metadata read_url deny rules emit actionable warnings
+  const emptyAllowAudit = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: [], deny: fullSafeDeny } },
+    auditOpts
+  );
+  assert.deepEqual(emptyAllowAudit.errors, []);
+  assert.ok(
+    emptyAllowAudit.warnings.some((w) => w.includes("missing 11 registered qqbot MCP tool") && w.includes("mcp(qqbot/mw)")),
+    "empty permissions.allow must warn about all missing registered MCP tools"
+  );
+
+  const partialAllowAudit = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows.filter((r) => r !== "mcp(qqbot/mw)"), deny: fullSafeDeny } },
+    auditOpts
+  );
+  assert.deepEqual(partialAllowAudit.errors, []);
+  assert.ok(
+    partialAllowAudit.warnings.some((w) => w.includes("missing 1 registered qqbot MCP tool") && w.includes("mcp(qqbot/mw)")),
+    "omitting a single registered MCP tool must warn specifically"
+  );
+
+  const missingProcAudit = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: fullSafeDeny.filter((r) => r !== "read_file(/proc)") } },
+    auditOpts
+  );
+  assert.deepEqual(missingProcAudit.errors, []);
+  assert.ok(
+    missingProcAudit.warnings.some((w) => w.includes("read_file(/proc)")),
+    "missing read_file(/proc) on Linux must warn"
+  );
+
+  const missingAllReadUrlAudit = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: fullSafeDeny.filter((r) => !r.startsWith("read_url(")) } },
+    auditOpts
+  );
+  assert.deepEqual(missingAllReadUrlAudit.errors, []);
+  assert.ok(
+    missingAllReadUrlAudit.warnings.some((w) => w.includes("read_url(localhost)") && w.includes("read_url(169.254.169.254)")),
+    "missing loopback/metadata read_url deny rules must warn"
+  );
+
+  const narrowReadUrlAudit = auditAgySettingsObject(
+    {
+      ...baseSafeSettings,
+      permissions: {
+        allow: allValidMcpAllows,
+        deny: [
+          ...fullSafeDeny.filter((r) => r !== "read_url(localhost)" && r !== "read_url(127.0.0.1)"),
+          "read_url(localhost:18791)",
+          "read_url(http://127.0.0.1)",
+        ],
+      },
+    },
+    auditOpts
+  );
+  assert.deepEqual(narrowReadUrlAudit.errors, []);
+  assert.ok(
+    narrowReadUrlAudit.warnings.some((w) => w.includes("read_url(localhost)") && w.includes("read_url(127.0.0.1)")),
+    "port-only or scheme-only read_url deny must not falsely suppress host-wide read_url warning"
+  );
 
   // R7 M2: Missing write_file deny on BOT_DATA_DIR or ENV_FILE MUST fail closed even when read_file is present
   const missingDataWriteDeny = auditAgySettingsObject(
@@ -561,24 +789,40 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     agyCliHome: "C:\\Users\\u\\.gemini\\antigravity-cli",
     homeDir: "C:\\Users\\u",
     platform: "win32",
-    allowExtraRules: true,
   };
   const winSafeDeny = [
+    "read_url(*)",
     "read_file(C:\\bot\\data)",
     "write_file(C:\\bot\\data)",
     "read_file(C:\\bot\\.env)",
     "write_file(C:\\bot\\.env)",
     "read_file(C:\\Users\\u\\.gemini\\antigravity-cli)",
     "write_file(C:\\Users\\u\\.gemini\\antigravity-cli)",
+    "read_file(~/.gemini/config)",
+    "write_file(~/.gemini/config)",
     "read_file(~/.ssh)",
     "write_file(~/.ssh)",
     "read_file(~/.bashrc)",
     "write_file(~/.bashrc)",
+    "read_file(~/.bash_profile)",
+    "write_file(~/.bash_profile)",
+    "read_file(~/.bash_login)",
+    "write_file(~/.bash_login)",
     "read_file(~/.profile)",
     "write_file(~/.profile)",
+    "read_file(~/.zshrc)",
+    "write_file(~/.zshrc)",
     "read_file(~/.config)",
     "write_file(~/.config)",
+    "read_file(~/.local)",
+    "write_file(~/.local)",
   ];
+  const winClean = auditAgySettingsObject(
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: winSafeDeny } },
+    winAuditOpts
+  );
+  assert.deepEqual(winClean.errors, []);
+  assert.deepEqual(winClean.warnings, []);
   for (const uncAllow of ["write_file(//server/share/x)", "write_file(\\\\server\\share\\x)"]) {
     const res = auditAgySettingsObject(
       { ...baseSafeSettings, permissions: { allow: [uncAllow], deny: winSafeDeny } },
@@ -587,18 +831,28 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     assert.ok(res.errors.length > 0, `Windows UNC allow rule "${uncAllow}" must be rejected`);
   }
   const winUncDeny = auditAgySettingsObject(
-    { ...baseSafeSettings, permissions: { allow: ["mcp(qqbot/qq_send_text)"], deny: [...winSafeDeny, "read_file(//server/share/x)"] } },
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: [...winSafeDeny, "read_file(//server/share/x)"] } },
     winAuditOpts
   );
   assert.ok(winUncDeny.errors.some((e) => e.includes("Non-absolute")), "Windows forward-slash UNC deny rule must be rejected");
   const paddedRelDeny = auditAgySettingsObject(
-    { ...baseSafeSettings, permissions: { allow: ["mcp(qqbot/qq_send_text)"], deny: [...fullSafeDeny, "  read_file(.env)  "] } },
+    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: [...fullSafeDeny, "  read_file(.env)  "] } },
     auditOpts
   );
   assert.ok(paddedRelDeny.errors.some((e) => e.includes("Non-absolute")), "Whitespace-padded relative deny rule must be trimmed and rejected");
 
-  // R3-1: Missing any sensitive home deny rule (~/.ssh, ~/.bashrc, ~/.profile, ~/.config) MUST fail closed
-  for (const relPath of [".ssh", ".bashrc", ".profile", ".config"]) {
+  // R3-1, R4-1 & R4-2: Missing any mandatory sensitive home deny rule MUST fail closed
+  for (const relPath of [
+    ".gemini/config",
+    ".ssh",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".config",
+    ".local",
+  ]) {
     const missingRead = auditAgySettingsObject(
       {
         ...baseSafeSettings,

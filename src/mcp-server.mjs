@@ -13,7 +13,7 @@ export function createMcpHttpHandler({
   tools = [],
   handleToolCall,
   serverName = "qqbot",
-  serverVersion = "1.2.1",
+  serverVersion = "1.2.2",
   maxBodyBytes = 1024 * 1024,
   authHint = "",
   authWarnIntervalMs = 60_000,
