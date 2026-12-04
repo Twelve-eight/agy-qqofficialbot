@@ -21,7 +21,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inflateRawSync } from "node:zlib";
+import { inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import { normalizeVersionTag } from "../src/plugins/sts-meme/catalog.mjs";
 import { computeDefaultAutoTrigger } from "../src/plugins/sts-meme/defaults.mjs";
 
@@ -39,6 +39,7 @@ function parseArgs(argv) {
     render: true,
     forceRender: false,
     renderLimit: 0,
+    onlyIds: null,
     edgePath: "",
     offline: false,
   };
@@ -54,11 +55,33 @@ function parseArgs(argv) {
     else if (a === "--render") args.render = true;
     else if (a === "--force-render") args.forceRender = true;
     else if (a === "--render-limit" && argv[i + 1]) args.renderLimit = Math.max(0, parseInt(argv[++i], 10) || 0);
+    else if (a === "--only-ids" && argv[i + 1]) {
+      args.onlyIds = new Set(
+        argv[++i]
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      );
+    }
     else if (a === "--edge" && argv[i + 1]) args.edgePath = argv[++i];
     else if (a === "--offline") args.offline = true;
   }
   return args;
 }
+
+// StS2 event-pool throwback cards whose VisualCardPool overrides frame & energy orb color
+const STS2_VISUAL_CARD_POOL_OVERRIDES = Object.freeze({
+  CLASH: "ironclad",
+  DUAL_WIELD: "ironclad",
+  ENTRENCH: "ironclad",
+  CALTROPS: "silent",
+  DISTRACTION: "silent",
+  OUTMANEUVER: "silent",
+  HELLO_WORLD: "defect",
+  REBOUND: "defect",
+  RIP_AND_TEAR: "defect",
+  STACK: "defect",
+});
 
 function toSafeSlug(raw) {
   return String(raw || "")
@@ -69,18 +92,21 @@ function toSafeSlug(raw) {
 }
 
 function computeRenderHash(card) {
-  const key = JSON.stringify({
+  const visualChar = card.visual_character || card.character;
+  const keyObj = {
     v: 2, // bump when renderer layout changes
     game: card.game,
     id: card.id,
     name_zh: card.name_zh,
     character: card.character,
+    ...(visualChar && visualChar !== card.character ? { visual_character: visualChar } : {}),
     type: card.type,
     rarity: card.rarity,
     cost: card.cost,
     star_cost: card.star_cost ?? null,
     description: card.description,
-  });
+  };
+  const key = JSON.stringify(keyObj);
   return crypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
 }
 
@@ -733,6 +759,118 @@ class GodotPck {
     return { width, height, bytes: b.subarray(52, 52 + expected) };
   }
 
+  /**
+   * Extract raw TTF/OTF bytes embedded inside a Godot 4 `.fontdata` (RSCC/RSRC FontFile).
+   */
+  extractGodotFontBytes(importPath) {
+    try {
+      const fontdataPath = this.resolveImportPath(importPath);
+      if (!fontdataPath) return null;
+      const raw = this.readBin(fontdataPath);
+      if (!raw || raw.length < 32) return null;
+
+      let dec = raw;
+      if (raw.toString("ascii", 0, 4) === "RSCC") {
+        const mode = raw.readUInt32LE(4);
+        const blockSize = raw.readUInt32LE(8);
+        const totalSize = raw.readUInt32LE(12);
+        if (!blockSize || !totalSize || totalSize > 256 * 1024 * 1024) return null;
+        const numBlocks = Math.ceil(totalSize / blockSize);
+        let pos = 16;
+        if (pos + numBlocks * 4 > raw.length) return null;
+        const lens = [];
+        for (let i = 0; i < numBlocks; i++) {
+          lens.push(raw.readUInt32LE(pos));
+          pos += 4;
+        }
+        const out = [];
+        for (let i = 0; i < numBlocks; i++) {
+          const clen = lens[i];
+          if (pos + clen > raw.length) return null;
+          const chunk = raw.subarray(pos, pos + clen);
+          pos += clen;
+          if (mode === 2 && typeof zstdDecompressSync === "function") {
+            out.push(zstdDecompressSync(chunk));
+          } else if (mode === 1) {
+            out.push(inflateSync(chunk));
+          } else {
+            return null;
+          }
+        }
+        dec = Buffer.concat(out).subarray(0, totalSize);
+      }
+
+      // Parse Godot 4 RSRC string table and locate FontFile internal resource
+      let pos = dec.toString("ascii", 0, 4) === "RSRC" ? 24 : 20;
+      const tlen = dec.readUInt32LE(pos);
+      pos += 4 + tlen + 8 + 4 + 8 + 44;
+      const strCount = dec.readUInt32LE(pos);
+      pos += 4;
+      const strs = [];
+      for (let i = 0; i < strCount && pos + 4 <= dec.length; i++) {
+        const sl = dec.readUInt32LE(pos);
+        pos += 4;
+        strs.push(dec.toString("utf8", pos, pos + sl).replace(/\0+$/, ""));
+        pos += sl;
+      }
+      const extCount = dec.readUInt32LE(pos);
+      pos += 4;
+      for (let i = 0; i < extCount && pos + 8 <= dec.length; i++) {
+        const tl = dec.readUInt32LE(pos);
+        pos += 4 + tl;
+        const pl = dec.readUInt32LE(pos);
+        pos += 4 + pl + 8;
+      }
+      const intCount = dec.readUInt32LE(pos);
+      pos += 4;
+      let mainOfs = 0;
+      for (let i = 0; i < intCount && pos + 12 <= dec.length; i++) {
+        const pl = dec.readUInt32LE(pos);
+        pos += 4 + pl;
+        mainOfs = Number(dec.readBigUInt64LE(pos));
+        pos += 8;
+      }
+
+      const idx = dec.indexOf(Buffer.from("FontFile\0"), Math.max(0, mainOfs - 32));
+      if (idx < 4) return null;
+      let mpos = idx - 4;
+      const rtypeLen = dec.readUInt32LE(mpos);
+      mpos += 4 + rtypeLen;
+      const propCount = dec.readUInt32LE(mpos);
+      mpos += 4;
+      for (let i = 0; i < propCount && mpos + 8 <= dec.length; i++) {
+        const nameIdx = dec.readUInt32LE(mpos);
+        mpos += 4;
+        const vtype = dec.readUInt32LE(mpos);
+        mpos += 4;
+        const name = strs[nameIdx];
+        if (name === "data" && vtype === 31) {
+          const blen = dec.readUInt32LE(mpos);
+          mpos += 4;
+          if (blen < 1000 || mpos + blen > dec.length) return null;
+          const bytes = Buffer.from(dec.subarray(mpos, mpos + blen));
+          const isOtf = bytes.toString("ascii", 0, 4) === "OTTO";
+          const isTtf = bytes[0] === 0x00 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00;
+          if (!isOtf && !isTtf) return null;
+          return { bytes, contentType: isOtf ? "font/otf" : "font/ttf" };
+        }
+        if (vtype === 1 || vtype === 2 || vtype === 3) mpos += 4;
+        else if (vtype === 4) {
+          const sl = dec.readUInt32LE(mpos);
+          mpos += 4 + sl;
+        } else if (vtype === 31) {
+          const bl = dec.readUInt32LE(mpos);
+          mpos += 4 + bl + ((4 - (bl % 4)) % 4);
+        } else {
+          break;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   close() {
     if (this.fd !== null && this.fd !== undefined) {
       try {
@@ -842,6 +980,16 @@ function inspectSts2PckAssets(pck) {
 
   const zhsLoc = JSON.parse(pck.readText("localization/zhs/cards.json") || "{}");
 
+  // Extract native bundled fonts (kept in-memory only for local rendering)
+  const fonts = new Map();
+  const loadFont = (key, importPath) => {
+    const f = pck.extractGodotFontBytes(importPath);
+    if (f) fonts.set(key, f);
+  };
+  loadFont("zhs_regular", "fonts/zhs/NotoSansMonoCJKsc-Regular.otf.import");
+  loadFont("kreon_bold", "fonts/kreon_bold.ttf.import");
+  loadFont("kreon_regular", "fonts/kreon_regular.ttf.import");
+
   return {
     frameMaterials,
     bannerMaterials,
@@ -851,6 +999,7 @@ function inspectSts2PckAssets(pck) {
     standaloneMap,
     portraitIndex,
     zhsLoc,
+    fonts,
   };
 }
 
@@ -913,6 +1062,7 @@ function normalizeSts2CardFromCodex(zCard, eCard, versionTag) {
   const nameZh = String(zCard.name || "").trim();
   const nameEn = String(eCard?.name || "").trim();
   const character = String(zCard.color || "colorless").trim().toLowerCase();
+  const visualCharacter = STS2_VISUAL_CARD_POOL_OVERRIDES[id] || character;
   const type = String(zCard.type_key || "Skill").trim().toLowerCase();
   const rarity = String(zCard.rarity_key || "Common").trim().toLowerCase();
   const cost = zCard.is_x_cost ? -1 : zCard.cost !== undefined && zCard.cost !== null ? zCard.cost : -2;
@@ -939,6 +1089,7 @@ function normalizeSts2CardFromCodex(zCard, eCard, versionTag) {
     name_en: nameEn,
     aliases: [],
     character,
+    ...(visualCharacter !== character ? { visual_character: visualCharacter } : {}),
     rarity,
     type,
     cost,
@@ -1023,6 +1174,7 @@ async function runBatchRenderer({ jobs, sts1Data, sts2Pck, sts2Assets, renderedH
           frameMaterials: sts2Assets.frameMaterials,
           bannerMaterials: sts2Assets.bannerMaterials,
           standaloneAssets: [...sts2Assets.standaloneMap.keys()],
+          fonts: [...(sts2Assets.fonts?.keys() || [])],
         }
       : null,
     hasSts1: Boolean(sts1Data),
@@ -1169,6 +1321,18 @@ async function runBatchRenderer({ jobs, sts1Data, sts2Pck, sts2Assets, renderedH
       if (sub.startsWith("/sts2/ui/") && sts2Assets) {
         const key = decodeURIComponent(sub.slice("/sts2/ui/".length));
         const item = sts2Assets.standaloneMap.get(key);
+        if (!item) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": item.contentType });
+        res.end(item.bytes);
+        return;
+      }
+      if (sub.startsWith("/sts2/font/") && sts2Assets?.fonts) {
+        const key = decodeURIComponent(sub.slice("/sts2/font/".length));
+        const item = sts2Assets.fonts.get(key);
         if (!item) {
           res.writeHead(404);
           res.end();
@@ -1444,6 +1608,7 @@ async function main() {
   // 4. Deduplicate render jobs across ALL installed versions + StS1 by render_hash
   const uniqueJobsByHash = new Map();
   const addCardJob = (card) => {
+    if (args.onlyIds && !args.onlyIds.has(String(card.id || "").toUpperCase())) return;
     if (uniqueJobsByHash.has(card.render_hash)) return;
     if (!args.forceRender && fs.existsSync(path.join(renderedHashDir, `${card.render_hash}.png`))) {
       return;
@@ -1464,6 +1629,7 @@ async function main() {
       name_zh: card.name_zh,
       name_en: card.name_en,
       character: card.character,
+      visual_character: card.visual_character || card.character,
       type: card.type,
       rarity: card.rarity,
       cost: card.cost,

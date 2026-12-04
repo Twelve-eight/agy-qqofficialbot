@@ -23,6 +23,33 @@
   try {
     const config = await (await fetch(`${basePath}/config.json`)).json();
     const FONT_UI = '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+    const FONT_STS2_CJK = '"Sts2ZhsRegular", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif';
+    const FONT_STS2_NUM = '"Sts2KreonBold", "Sts2ZhsRegular", serif';
+
+    // Load bundled native StS2 fonts from loopback server when available
+    if (config.hasSts2 && Array.isArray(config.sts2?.fonts) && config.sts2.fonts.length > 0) {
+      logStatus(`Loading ${config.sts2.fonts.length} native StS2 font(s)...`);
+      const fontMeta = {
+        zhs_regular: { family: "Sts2ZhsRegular", weight: "400" },
+        kreon_bold: { family: "Sts2KreonBold", weight: "700" },
+        kreon_regular: { family: "Sts2KreonRegular", weight: "400" },
+      };
+      for (const key of config.sts2.fonts) {
+        const m = fontMeta[key];
+        if (!m) continue;
+        try {
+          const ff = new FontFace(m.family, `url(${basePath}/sts2/font/${encodeURIComponent(key)})`, {
+            weight: m.weight,
+            style: "normal",
+          });
+          await ff.load();
+          document.fonts.add(ff);
+        } catch (err) {
+          logStatus(`Font load skipped (${key}): ${err?.message || err}`);
+        }
+      }
+      await document.fonts.ready;
+    }
 
     // =========================================================================
     // 1. WebGL2 Helper: Exact StS2 shaders/hsv.gdshader + BC7 Texture Decoding
@@ -333,8 +360,8 @@
       });
     }
 
-    function layoutRichLines(ctx, paragraphs, maxWidth, fontSize, fontWeight = 500) {
-      ctx.font = `${fontWeight} ${fontSize}px ${FONT_UI}`;
+    function layoutRichLines(ctx, paragraphs, maxWidth, fontSize, fontWeight = 500, fontFamily = FONT_UI) {
+      ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
       const iconSize = Math.round(fontSize * 1.06);
       const outLines = [];
 
@@ -380,13 +407,29 @@
       return outLines;
     }
 
-    function drawRichDescription(ctx, text, box, { maxFont = 38, minFont = 22, fontWeight = 500, energyIconImg = null, starIconImg = null } = {}) {
+    function drawRichDescription(
+      ctx,
+      text,
+      box,
+      {
+        maxFont = 38,
+        minFont = 22,
+        fontWeight = 500,
+        fontFamily = FONT_UI,
+        lineHeightFactor = 1.28,
+        shadowColor = "rgba(0, 0, 0, 0.35)",
+        shadowOffset = 2,
+        shadowBlur = 2,
+        energyIconImg = null,
+        starIconImg = null,
+      } = {}
+    ) {
       const paragraphs = tokenizeRichText(text);
       let chosenSize = minFont;
       let chosenLines = [];
       for (let fs = maxFont; fs >= minFont; fs -= 2) {
-        const lines = layoutRichLines(ctx, paragraphs, box.w, fs, fontWeight);
-        const lineH = fs * 1.28;
+        const lines = layoutRichLines(ctx, paragraphs, box.w, fs, fontWeight, fontFamily);
+        const lineH = fs * lineHeightFactor;
         if (lines.length * lineH <= box.h) {
           chosenSize = fs;
           chosenLines = lines;
@@ -398,19 +441,19 @@
         }
       }
 
-      const lineH = chosenSize * 1.28;
+      const lineH = chosenSize * lineHeightFactor;
       const totalH = chosenLines.length * lineH;
       let y = box.y + (box.h - totalH) / 2 + chosenSize * 0.5;
       const iconSize = Math.round(chosenSize * 1.02);
 
       ctx.save();
-      ctx.font = `${fontWeight} ${chosenSize}px ${FONT_UI}`;
+      ctx.font = `${fontWeight} ${chosenSize}px ${fontFamily}`;
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
-      ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
-      ctx.shadowOffsetX = 2;
-      ctx.shadowOffsetY = 2;
-      ctx.shadowBlur = 2;
+      ctx.shadowColor = shadowColor;
+      ctx.shadowOffsetX = shadowOffset;
+      ctx.shadowOffsetY = shadowOffset;
+      ctx.shadowBlur = shadowBlur;
 
       for (const line of chosenLines) {
         let x = box.x + (box.w - line.width) / 2;
@@ -435,9 +478,26 @@
       ctx.restore();
     }
 
-    function drawStrokedText(ctx, text, x, y, { font, fill, stroke, strokeWidth, shadowColor = "rgba(0,0,0,0.3)", shadowOffset = 3, maxWidth = 0 } = {}) {
+    function drawStrokedText(
+      ctx,
+      text,
+      x,
+      y,
+      {
+        font,
+        fill,
+        stroke,
+        strokeWidth,
+        shadowColor = "rgba(0,0,0,0.3)",
+        shadowOffset = 3,
+        shadowBlur = 2,
+        letterSpacing = "",
+        maxWidth = 0,
+      } = {}
+    ) {
       ctx.save();
       ctx.font = font;
+      if (letterSpacing && "letterSpacing" in ctx) ctx.letterSpacing = letterSpacing;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.lineJoin = "round";
@@ -446,7 +506,7 @@
         ctx.shadowColor = shadowColor;
         ctx.shadowOffsetX = shadowOffset;
         ctx.shadowOffsetY = shadowOffset;
-        ctx.shadowBlur = 2;
+        ctx.shadowBlur = shadowBlur;
       }
       if (stroke && strokeWidth > 0) {
         ctx.strokeStyle = stroke;
@@ -558,19 +618,20 @@
       const borderType = ["attack", "skill", "power"].includes(job.type) ? job.type : "skill";
       const rarity = job.rarity || "common";
       const isAncient = rarity === "ancient";
-      const frameColorKey = STS2_FRAME_COLOR_MAP[job.character] || "colorless";
+      const visualChar = job.visual_character || job.character;
+      const frameColorKey = STS2_FRAME_COLOR_MAP[visualChar] || "colorless";
       const frameHsv = config.sts2.frameMaterials[frameColorKey] || config.sts2.frameMaterials.colorless;
       const bannerMatKey = config.sts2.bannerMaterials[rarity] ? rarity : "common";
       const bannerHsv = config.sts2.bannerMaterials[bannerMatKey] || config.sts2.bannerMaterials.common;
 
       const portraitImg = job.portraitUrl ? await loadImage(`${basePath}${job.portraitUrl}`) : null;
       try {
-        // 1. Subtle drop shadow using frame silhouette
+        // 1. Subtle drop shadow using frame silhouette (card.tscn modulate alpha=0.251)
       const shadowFrame = getSts2Sprite(
         isAncient ? "card_frame_ancient_s" : `card_frame_${cardType}_s`,
         "shadow",
         { h: 1, s: 0, v: 0 },
-        [0, 0, 0, 0.28]
+        [0, 0, 0, 0.251]
       );
       if (shadowFrame) {
         ctx.drawImage(shadowFrame, cx - 138 * S, cy - 199 * S, 300 * S, 422 * S);
@@ -603,7 +664,7 @@
         }
         const ancientBanner = getSts2Sprite("ancient_banner", "none", null);
         if (ancientBanner) {
-          ctx.drawImage(ancientBanner, cx - 163 * S, cy - 207 * S, 327 * S, 83 * S);
+          drawCover(ctx, ancientBanner, cx - 163 * S, cy - 207 * S, 327 * S, 83 * S);
         }
       } else {
         // Standard StS2 layout (exact scenes/cards/card.tscn Z-order & offsets)
@@ -627,52 +688,68 @@
 
         const banner = getSts2Sprite("card_banner", `b_${bannerMatKey}`, bannerHsv);
         if (banner) {
-          ctx.drawImage(banner, cx - 163 * S, cy - 207 * S, 327 * S, 83 * S);
+          // TitleBanner stretch_mode = 6 (KEEP_ASPECT_COVERED)
+          drawCover(ctx, banner, cx - 163 * S, cy - 207 * S, 327 * S, 83 * S);
         }
       }
 
-      // DescriptionLabel: (-122, 37) to (121, 173)
+      // DescriptionLabel: (-122, 37) to (121, 173), NotoSansMonoCJKsc-Regular @ 21*0.95, crisp Godot shadow
       const inlineEnergyImg =
-        sts2Images.get(`inline_energy_${job.character}`) || sts2Images.get("inline_energy_colorless");
+        sts2Images.get(`inline_energy_${visualChar}`) || sts2Images.get("inline_energy_colorless");
       const inlineStarImg = sts2Images.get("inline_star");
       drawRichDescription(
         ctx,
         job.description || "",
         {
-          x: cx - 120 * S,
-          y: cy + 39 * S,
-          w: 240 * S,
-          h: 134 * S,
+          x: cx - 122 * S,
+          y: cy + 37 * S,
+          w: 243 * S,
+          h: 136 * S,
         },
         {
-          maxFont: 19 * S,
-          minFont: 11 * S,
-          fontWeight: 500,
+          maxFont: Math.round(21 * 0.95 * S),
+          minFont: Math.round(12 * 0.95 * S),
+          fontWeight: 400,
+          fontFamily: FONT_STS2_CJK,
+          lineHeightFactor: 1.24,
+          shadowColor: "rgba(0, 0, 0, 0.38)",
+          shadowOffset: 4,
+          shadowBlur: 0,
           energyIconImg: inlineEnergyImg,
           starIconImg: inlineStarImg,
         }
       );
 
-      // TitleLabel: (-105, -204) to (105, -150)
+      // TitleLabel: (-105, -204) to (105, -150), Regular 400 NotoSansMonoCJKsc @ 26*0.95 with spacing_glyph=1
       const titleText = job.name_zh || job.name_en || job.id;
-      const titleLen = [...titleText].length;
-      const titleFontPx = titleLen <= 5 ? 25 * S : titleLen <= 7 ? 22 * S : titleLen <= 9 ? 19 * S : 16 * S;
+      let titleFontPx = Math.round(26 * 0.95 * S);
+      ctx.save();
+      if ("letterSpacing" in ctx) ctx.letterSpacing = "2px";
+      while (titleFontPx > 28) {
+        ctx.font = `400 ${titleFontPx}px ${FONT_STS2_CJK}`;
+        if (ctx.measureText(titleText).width <= 210 * S) break;
+        titleFontPx -= 2;
+      }
+      ctx.restore();
       const titleOutline = STS2_TITLE_OUTLINE[rarity] || STS2_TITLE_OUTLINE.common;
-      drawStrokedText(ctx, titleText, cx, cy - 175 * S, {
-        font: `700 ${titleFontPx}px ${FONT_UI}`,
+      drawStrokedText(ctx, titleText, cx, cy - 178 * S, {
+        font: `400 ${titleFontPx}px ${FONT_STS2_CJK}`,
         fill: "#FFF6E2",
         stroke: titleOutline,
         strokeWidth: 10,
-        shadowColor: "rgba(0,0,0,0.28)",
-        shadowOffset: 3,
-        maxWidth: 216 * S,
+        shadowColor: "rgba(0, 0, 0, 0.24)",
+        shadowOffset: 4,
+        shadowBlur: 0,
+        letterSpacing: "2px",
+        maxWidth: 214 * S,
       });
 
-      // TypePlaque + TypeLabel: NinePatchRect at y=1..38, width = max(textW + 17, 61)
+      // TypePlaque + TypeLabel: NinePatchRect at y=1..38, width = max(max(textW, 44) + 17, 61)
       const typeText = TYPE_ZH[job.type] || "技能";
-      ctx.font = `700 ${16 * S}px ${FONT_UI}`;
+      const typeFontPx = Math.round(16 * 0.95 * S);
+      ctx.font = `400 ${typeFontPx}px ${FONT_STS2_CJK}`;
       const typeTextW = ctx.measureText(typeText).width;
-      const plaqueW = Math.max(typeTextW + 17 * S, 61 * S);
+      const plaqueW = Math.max(Math.max(typeTextW, 44 * S) + 17 * S, 61 * S);
       const plaqueH = 37 * S;
       const plaqueX = cx - plaqueW / 2;
       const plaqueY = cy + 1 * S;
@@ -681,24 +758,25 @@
         drawNinePatchHorizontal(ctx, plaqueImg, plaqueX, plaqueY, plaqueW, plaqueH, 13, 12);
       }
       ctx.save();
-      ctx.font = `700 ${16 * S}px ${FONT_UI}`;
-      ctx.fillStyle = "rgba(0, 0, 0, 0.78)";
+      ctx.font = `400 ${typeFontPx}px ${FONT_STS2_CJK}`;
+      ctx.fillStyle = "rgba(0, 0, 0, 0.753)";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(typeText, cx, plaqueY + plaqueH / 2 + 1);
+      // Vertically center within the visible gold bar above the baked bottom shadow of 61x37 plaque2
+      ctx.fillText(typeText, cx, plaqueY + 16.5 * S);
       ctx.restore();
 
-      // EnergyIcon + EnergyLabel: (-166, -227) to (-102, -163) (64x64)
+      // EnergyIcon + EnergyLabel: (-166, -227) to (-102, -163) (64x64), Kreon-Bold 32px
       const hasCost = job.cost !== null && job.cost !== undefined && (job.cost === "X" || job.cost === -1 || Number(job.cost) >= 0);
       if (hasCost) {
         const energyEx = cx - 166 * S;
         const energyEy = cy - 227 * S;
         const energySize = 64 * S;
-        if (job.character === "fool" && sts2Images.has("energy_fool")) {
+        if (visualChar === "fool" && sts2Images.has("energy_fool")) {
           ctx.drawImage(sts2Images.get("energy_fool"), energyEx, energyEy, energySize, energySize);
         } else {
-          const eKey = config.sts2.sprites[`energy_${job.character}`]
-            ? `energy_${job.character}`
+          const eKey = config.sts2.sprites[`energy_${visualChar}`]
+            ? `energy_${visualChar}`
             : "energy_colorless";
           const eSprite = getSts2Sprite(eKey, "raw", null);
           if (eSprite) {
@@ -706,17 +784,18 @@
           }
         }
         const costLabel = job.cost === -1 || String(job.cost).toUpperCase() === "X" ? "X" : String(job.cost);
-        drawStrokedText(ctx, costLabel, energyEx + energySize / 2, energyEy + energySize / 2 + 2, {
-          font: `800 ${32 * S}px ${FONT_UI}`,
+        drawStrokedText(ctx, costLabel, energyEx + energySize / 2, energyEy + energySize / 2, {
+          font: `700 ${32 * S}px ${FONT_STS2_NUM}`,
           fill: "#FFF6E2",
           stroke: STS2_ENERGY_OUTLINE[job.character] || "#4D4A43",
-          strokeWidth: 12,
-          shadowColor: "rgba(0,0,0,0.28)",
-          shadowOffset: 3,
+          strokeWidth: 11,
+          shadowColor: "rgba(0, 0, 0, 0.24)",
+          shadowOffset: 4,
+          shadowBlur: 0,
         });
       }
 
-      // StarIcon + StarLabel (Regent star cost): (-186, -189) to (-128, -131)
+      // StarIcon + StarLabel (Regent star cost): (-186, -189) to (-128, -131), Kreon-Bold 22px
       if (job.star_cost !== null && job.star_cost !== undefined && job.star_cost !== "") {
         const starImg = sts2Images.get("energy_star");
         const sx = cx - 186 * S;
@@ -725,13 +804,14 @@
         if (starImg) {
           ctx.drawImage(starImg, sx, sy, ssize, ssize);
         }
-        drawStrokedText(ctx, String(job.star_cost), sx + ssize / 2, sy + ssize / 2 + 1, {
-          font: `800 ${22 * S}px ${FONT_UI}`,
+        drawStrokedText(ctx, String(job.star_cost), sx + ssize / 2, sy + ssize / 2 + 1 * S, {
+          font: `700 ${22 * S}px ${FONT_STS2_NUM}`,
           fill: "#FFF6E2",
           stroke: "#175561",
           strokeWidth: 9,
-          shadowColor: "rgba(0,0,0,0.28)",
-          shadowOffset: 2,
+          shadowColor: "rgba(0, 0, 0, 0.24)",
+          shadowOffset: 4,
+          shadowBlur: 0,
         });
       }
       } finally {
