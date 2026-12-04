@@ -24,7 +24,7 @@ This skill helps operators deploy and maintain `agy-qqofficialbot` safely at the
 2. **Configure `~/.gemini/antigravity-cli/settings.json`**:
    Start from `config/agy-settings.example.json` and replace placeholder paths with real paths for the bot OS user:
    - Keep `"enableTerminalSandbox": true` and `"toolPermission": "proceed-in-sandbox"` (or `"request-review"` / `"strict"`).
-   - Keep `"permissions.allow"` strictly limited to the 11 registered `mcp(qqbot/<tool>)` entries (`qq_send_text`, `qq_send_image`, `qq_send_file`, `qq_generate_image`, `qq_recall_message`, `qq_get_recent_messages`, `qq_send_typing`, `qq_save_sticker`, `qq_list_stickers`, `mw`, `web_fetch`); omitting any registered tool triggers a `[SANDBOX AUDIT WARN]` warning.
+   - Keep `"permissions.allow"` strictly limited to the 13 registered `mcp(qqbot/<tool>)` entries (`qq_send_text`, `qq_send_image`, `qq_send_file`, `qq_generate_image`, `qq_recall_message`, `qq_get_recent_messages`, `qq_send_typing`, `qq_save_sticker`, `qq_list_stickers`, `mw`, `web_fetch`, `sts_search_cards`, `sts_send_card`); omitting any registered tool triggers a `[SANDBOX AUDIT WARN]` warning. (The built-in Slay the Spire meme plugin is disabled by default via `STS_MEME_ENABLED=0`.)
    - Ensure `"permissions.deny"` covers `BOT_DATA_DIR`, `ENV_FILE`, `antigravity-oauth-token`, `AGY_CLI_HOME` (`read_file` and `write_file`), `/run/credentials` (Linux; mandatory when `CREDENTIALS_DIRECTORY` is set), and all 9 mandatory sensitive home targets (`~/.gemini/config`, `~/.ssh`, `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.zshrc`, `~/.config`, `~/.local`) for both `read_file` and `write_file` (either absolute home paths or `~/` paths are accepted), plus `read_file(/proc)` (Linux) and loopback/cloud-metadata `read_url(...)` rules (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, `169.254.169.254`, `metadata.google.internal`).
 
 3. **Register the authenticated local MCP server**:
@@ -62,7 +62,7 @@ Understand the probe's boundary clearly:
 
 ## 4. Upgrading from `v1.0.x` & Common Troubleshooting
 
-- **Legacy workspace migration (`v1.0.x` -> `v1.2.2`)**:
+- **Legacy workspace migration (`v1.0.x` -> `v1.3.0`)**:
   On startup under default `SESSION_SCOPE=channel`, the bridge automatically inspects and safely migrates legacy files out of the model-readable workspace (refusing and removing symlinks/junctions without reading targets, and preserving existing destination files on name collision):
   - `workspace/memory.md(.bak)` -> `BOT_DATA_DIR/memories/legacy-workspace-memory.md(.bak)`
   - `workspace/people.md` -> `BOT_DATA_DIR/legacy-workspace-people.md`

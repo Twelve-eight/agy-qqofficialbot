@@ -397,7 +397,7 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
     logWarn: () => {},
   });
   assert.equal(resWarn.ok, true);
-  assert.ok(resWarn.warnings.some((w) => w.includes("missing 11 registered qqbot MCP tool")));
+  assert.ok(resWarn.warnings.some((w) => w.includes(`missing ${REGISTERED_QQBOT_MCP_TOOLS.length} registered qqbot MCP tool`)));
   assert.ok(resWarn.warnings.some((w) => w.includes("read_file(/proc)")));
   assert.ok(resWarn.warnings.some((w) => w.includes("read_url(localhost)")));
 
@@ -565,7 +565,7 @@ test("R3-1/R4-1/R4-2/R4-4: createBotApp unconditionally enforces strict allowlis
       logger: capWarn.logger,
     });
     try {
-      assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes("missing 11 registered qqbot MCP tool")));
+      assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes(`missing ${REGISTERED_QQBOT_MCP_TOOLS.length} registered qqbot MCP tool`)));
       assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes("read_url(localhost)")));
       if (process.platform === "linux") {
         assert.ok(capWarn.warns.some((w) => w.includes("[SANDBOX AUDIT WARN]") && w.includes("read_file(/proc)")));

@@ -1,0 +1,60 @@
+{
+  "version": "example",
+  "note": "Minimal schema template only. Build full local StS1/StS2 catalogs into data/sts-meme/ using scripts/build-sts-cards.mjs from your own local game copies.",
+  "cards": [
+    {
+      "uid": "sts1:Biased Cognition",
+      "id": "Biased Cognition",
+      "slug": "biased_cognition",
+      "game": "sts1",
+      "version": "v2.3.4",
+      "name_zh": "偏差认知",
+      "name_en": "Biased Cognition",
+      "aliases": ["偏认"],
+      "character": "defect",
+      "rarity": "rare",
+      "type": "power",
+      "cost": 1,
+      "cost_upgraded": 1,
+      "description": "示例卡面效果（请运行 scripts/build-sts-cards.mjs 从本地正版副本构建完整中文卡池）。",
+      "description_upgraded": "示例升级效果（请运行 scripts/build-sts-cards.mjs 构建）。",
+      "auto_trigger": true
+    },
+    {
+      "uid": "sts1:Strike_R",
+      "id": "Strike_R",
+      "slug": "strike_r",
+      "game": "sts1",
+      "version": "v2.3.4",
+      "name_zh": "打击",
+      "name_en": "Strike",
+      "aliases": [],
+      "character": "ironclad",
+      "rarity": "basic",
+      "type": "attack",
+      "cost": 1,
+      "cost_upgraded": 1,
+      "description": "示例基础攻击卡（默认 auto_trigger=false 以避开日常高频词）。",
+      "description_upgraded": "示例基础攻击卡（升级）。",
+      "auto_trigger": false
+    },
+    {
+      "uid": "sts2:ALL_IS_WELL",
+      "id": "ALL_IS_WELL",
+      "slug": "all_is_well",
+      "game": "sts2",
+      "version": "v0.114.0",
+      "name_zh": "万事无忧",
+      "name_en": "All Is Well",
+      "aliases": [],
+      "character": "fool",
+      "rarity": "uncommon",
+      "type": "power",
+      "cost": 1,
+      "cost_upgraded": 1,
+      "description": "示例 StS2 愚者（Fool）卡牌（完整卡面文本与历史版本请运行本地构建脚本生成）。",
+      "description_upgraded": "示例 StS2 愚者（Fool）卡牌（升级）。",
+      "auto_trigger": true
+    }
+  ]
+}

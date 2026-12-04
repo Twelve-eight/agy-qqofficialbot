@@ -1,0 +1,963 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>StS Card 1:1 Native Renderer</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font-family: "Microsoft YaHei", sans-serif; }
+</style>
+</head>
+<body>
+<div id="status">init</div>
+<script>
+(async () => {
+  const params = new URLSearchParams(location.search);
+  const basePath = location.pathname.replace(/\/render\.html$/, "");
+
+  const statusEl = document.getElementById("status");
+  const logStatus = (msg) => {
+    statusEl.textContent = msg;
+    fetch(`${basePath}/log`, { method: "POST", body: String(msg) }).catch(() => {});
+  };
+
+  try {
+    const config = await (await fetch(`${basePath}/config.json`)).json();
+    const FONT_UI = '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+
+    // =========================================================================
+    // 1. WebGL2 Helper: Exact StS2 shaders/hsv.gdshader + BC7 Texture Decoding
+    // =========================================================================
+    const glCanvas = document.createElement("canvas");
+    const gl = glCanvas.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+    if (!gl) throw new Error("WebGL2 unavailable in headless browser");
+    const bptcExt = gl.getExtension("EXT_texture_compression_bptc");
+
+    const VS_SRC = `#version 300 es
+      in vec2 a_pos;
+      in vec2 a_uv;
+      out vec2 v_uv;
+      void main() {
+        v_uv = a_uv;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+      }
+    `;
+
+    // Standard NTSC YIQ-space HSV color adjustment shader matching card material parameters
+    const FS_HSV_SRC = `#version 300 es
+      precision highp float;
+      uniform sampler2D u_tex;
+      uniform float u_h;
+      uniform float u_s;
+      uniform float u_v;
+      uniform vec4 u_modulate;
+      in vec2 v_uv;
+      out vec4 outColor;
+
+      void main() {
+        mat3 RGB_to_YIQ = mat3(
+          vec3(0.2989,  0.5959,  0.2115),
+          vec3(0.5870, -0.2774, -0.5229),
+          vec3(0.1140, -0.3216,  0.3114)
+        );
+        vec4 col = texture(u_tex, v_uv);
+        vec3 yiq = RGB_to_YIQ * col.rgb;
+        float hue = mix(0.0, 6.283185, 1.0 - u_h);
+        float sin_h = sin(hue);
+        float cos_h = cos(hue);
+        mat3 hue_shift = mat3(
+          vec3(1.0, 0.0, 0.0),
+          vec3(0.0, cos_h, -sin_h),
+          vec3(0.0, sin_h, cos_h)
+        );
+        // Matches Godot GLSL: col.rgb *= hue_shift (row-vector * matrix = transpose(hue_shift) * col)
+        yiq = yiq * hue_shift;
+        mat3 sat_shift = mat3(
+          vec3(1.0, 0.0, 0.0),
+          vec3(0.0, u_s, 0.0),
+          vec3(0.0, 0.0, u_s)
+        );
+        yiq = sat_shift * yiq;
+        yiq = mix(vec3(0.0), yiq, u_v);
+        col.rgb = inverse(RGB_to_YIQ) * yiq;
+        outColor = clamp(col, 0.0, 1.0) * u_modulate;
+      }
+    `;
+
+    function compileShader(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(sh) || "Shader compile error");
+      }
+      return sh;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS_SRC));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS_HSV_SRC));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog) || "Program link error");
+    }
+
+    const quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    const locPos = gl.getAttribLocation(prog, "a_pos");
+    const locUv = gl.getAttribLocation(prog, "a_uv");
+    const uTex = gl.getUniformLocation(prog, "u_tex");
+    const uH = gl.getUniformLocation(prog, "u_h");
+    const uS = gl.getUniformLocation(prog, "u_s");
+    const uV = gl.getUniformLocation(prog, "u_v");
+    const uMod = gl.getUniformLocation(prog, "u_modulate");
+
+    function createTexFromImage(img) {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      return tex;
+    }
+
+    function createTexFromBc7(bytes, width, height) {
+      if (!bptcExt) throw new Error("EXT_texture_compression_bptc unavailable");
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.compressedTexImage2D(
+        gl.TEXTURE_2D,
+        0,
+        bptcExt.COMPRESSED_RGBA_BPTC_UNORM_EXT,
+        width,
+        height,
+        0,
+        bytes
+      );
+      return tex;
+    }
+
+    /**
+     * Extract a sub-rectangle from a WebGL2 texture, optionally applying StS2's hsv.gdshader,
+     * and return a standalone 2D HTMLCanvasElement (preserving exact Sprite margin if provided).
+     */
+    function bakeGlSprite(tex, texW, texH, rect, hsv = null, modulate = [1, 1, 1, 1]) {
+      const { x, y, w, h, mx = 0, my = 0, mw = 0, mh = 0 } = rect;
+      glCanvas.width = w;
+      glCanvas.height = h;
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.disable(gl.BLEND);
+
+      const u0 = x / texW;
+      const v0 = y / texH;
+      const u1 = (x + w) / texW;
+      const v1 = (y + h) / texH;
+      // Flip Y so canvas top matches texture top
+      const verts = new Float32Array([
+        -1,  1, u0, v0,
+         1,  1, u1, v0,
+        -1, -1, u0, v1,
+         1, -1, u1, v1,
+      ]);
+
+      gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STREAM_DRAW);
+      gl.enableVertexAttribArray(locPos);
+      gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(locUv);
+      gl.vertexAttribPointer(locUv, 2, gl.FLOAT, false, 16, 8);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1i(uTex, 0);
+      gl.uniform1f(uH, hsv ? hsv.h : 1.0);
+      gl.uniform1f(uS, hsv ? hsv.s : 1.0);
+      gl.uniform1f(uV, hsv ? hsv.v : 1.0);
+      gl.uniform4f(uMod, modulate[0], modulate[1], modulate[2], modulate[3]);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      const fullW = w + mw;
+      const fullH = h + mh;
+      const out = document.createElement("canvas");
+      out.width = fullW;
+      out.height = fullH;
+      const octx = out.getContext("2d");
+      octx.drawImage(glCanvas, mx, my);
+      return out;
+    }
+
+    async function loadImage(url) {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const bc7W = parseInt(res.headers.get("X-Bc7-Width") || "0", 10);
+      const bc7H = parseInt(res.headers.get("X-Bc7-Height") || "0", 10);
+      if (bc7W > 0 && bc7H > 0) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const tex = createTexFromBc7(bytes, bc7W, bc7H);
+        const canvas = bakeGlSprite(tex, bc7W, bc7H, { x: 0, y: 0, w: bc7W, h: bc7H }, null);
+        gl.deleteTexture(tex);
+        return canvas;
+      }
+      const blob = await res.blob();
+      return createImageBitmap(blob);
+    }
+
+    // =========================================================================
+    // 2. Load StS2 Native Assets (ui_atlas BC7, plaque, energy icons, ancient)
+    // =========================================================================
+    const sts2Atlases = new Map(); // name -> { tex, w, h }
+    const sts2Images = new Map();  // key -> ImageBitmap
+    const sts2PlaqueTex = { tex: null, w: 0, h: 0 };
+
+    if (config.hasSts2) {
+      logStatus("Loading StS2 native atlases & UI assets...");
+      for (const a of config.sts2.atlases) {
+        const buf = new Uint8Array(await (await fetch(`${basePath}/sts2/atlas/${encodeURIComponent(a.name)}`)).arrayBuffer());
+        const tex = createTexFromBc7(buf, a.width, a.height);
+        sts2Atlases.set(a.name, { tex, w: a.width, h: a.height });
+      }
+      for (const key of config.sts2.standaloneAssets) {
+        const img = await loadImage(`${basePath}/sts2/ui/${encodeURIComponent(key)}`);
+        if (img) sts2Images.set(key, img);
+      }
+      const plaqueImg = sts2Images.get("plaque");
+      if (plaqueImg) {
+        sts2PlaqueTex.tex = createTexFromImage(plaqueImg);
+        sts2PlaqueTex.w = plaqueImg.width;
+        sts2PlaqueTex.h = plaqueImg.height;
+      }
+    }
+
+    const spriteCache = new Map();
+    function getSts2Sprite(spriteKey, hsvKey, hsvObj, modulate = [1, 1, 1, 1]) {
+      const cacheKey = `${spriteKey}|${hsvKey}|${modulate.join(",")}`;
+      if (spriteCache.has(cacheKey)) return spriteCache.get(cacheKey);
+      const sp = config.sts2?.sprites?.[spriteKey];
+      if (!sp) return null;
+      const atl = sts2Atlases.get(sp.atlas);
+      if (!atl) return null;
+      const baked = bakeGlSprite(atl.tex, atl.w, atl.h, sp, hsvObj, modulate);
+      spriteCache.set(cacheKey, baked);
+      return baked;
+    }
+
+    function getSts2Plaque(rarityKey, hsvObj) {
+      const cacheKey = `plaque|${rarityKey}`;
+      if (spriteCache.has(cacheKey)) return spriteCache.get(cacheKey);
+      if (!sts2PlaqueTex.tex) return null;
+      const baked = bakeGlSprite(
+        sts2PlaqueTex.tex,
+        sts2PlaqueTex.w,
+        sts2PlaqueTex.h,
+        { x: 0, y: 0, w: sts2PlaqueTex.w, h: sts2PlaqueTex.h },
+        hsvObj
+      );
+      spriteCache.set(cacheKey, baked);
+      return baked;
+    }
+
+    // =========================================================================
+    // 3. Load StS1 Native cardui.atlas Pages
+    // =========================================================================
+    const sts1Pages = new Map();
+    if (config.hasSts1) {
+      logStatus("Loading StS1 cardui.atlas pages...");
+      for (const page of config.sts1.pages) {
+        const img = await loadImage(`${basePath}/sts1/atlas/${encodeURIComponent(page)}`);
+        if (img) sts1Pages.set(page, img);
+      }
+    }
+
+    // =========================================================================
+    // 4. Shared Rich-Text Description Renderer (handles [gold], [energy:N], [star:N])
+    // =========================================================================
+    const COLOR_MAP = {
+      gold: "#EFC851",
+      red: "#FF5555",
+      green: "#7FFF00",
+      blue: "#87CEEB",
+      aqua: "#2AEBBE",
+      purple: "#EE82EE",
+      orange: "#FFA518",
+      pink: "#FF78A0",
+    };
+
+    function tokenizeRichText(raw) {
+      const lines = String(raw || "").split(/\r?\n/);
+      return lines.map((line) => {
+        const tokens = [];
+        let color = "#FFF6E2";
+        const stack = [];
+        const re = /\[(\/?)(gold|red|green|blue|aqua|purple|orange|pink|b|i)\]|\[(energy|star):(\d+|X)\]/gi;
+        let last = 0;
+        let m;
+        while ((m = re.exec(line)) !== null) {
+          if (m.index > last) {
+            const seg = line.slice(last, m.index);
+            if (seg) tokens.push({ kind: "text", text: seg, color });
+          }
+          if (m[3]) {
+            const iconKind = m[3].toLowerCase();
+            const countRaw = m[4];
+            const count = countRaw.toUpperCase() === "X" ? 1 : Math.min(6, Math.max(1, parseInt(countRaw, 10) || 1));
+            for (let k = 0; k < count; k++) {
+              tokens.push({ kind: "icon", icon: iconKind });
+            }
+          } else {
+            const closing = m[1] === "/";
+            const tag = m[2].toLowerCase();
+            if (COLOR_MAP[tag]) {
+              if (!closing) {
+                stack.push(color);
+                color = COLOR_MAP[tag];
+              } else {
+                color = stack.length ? stack.pop() : "#FFF6E2";
+              }
+            }
+          }
+          last = m.index + m[0].length;
+        }
+        if (last < line.length) {
+          tokens.push({ kind: "text", text: line.slice(last), color });
+        }
+        return tokens;
+      });
+    }
+
+    function layoutRichLines(ctx, paragraphs, maxWidth, fontSize, fontWeight = 500) {
+      ctx.font = `${fontWeight} ${fontSize}px ${FONT_UI}`;
+      const iconSize = Math.round(fontSize * 1.06);
+      const outLines = [];
+
+      for (const para of paragraphs) {
+        if (para.length === 0) {
+          outLines.push({ width: 0, items: [] });
+          continue;
+        }
+        // Keep numbers + trailing unit (e.g. 7次, 4点, 2层) and ASCII words together for clean CJK wrapping
+        const atoms = [];
+        for (const tok of para) {
+          if (tok.kind === "icon") {
+            atoms.push({ kind: "icon", icon: tok.icon, w: iconSize + 2 });
+          } else {
+            const parts =
+              tok.text.match(/[0-9]+(?:[点张层次回个名条把秒%])?|[A-Za-z0-9+\-./%]+|\s+|./g) || [];
+            for (const p of parts) {
+              atoms.push({ kind: "text", text: p, color: tok.color, w: ctx.measureText(p).width });
+            }
+          }
+        }
+        let cur = [];
+        let curW = 0;
+        for (const atom of atoms) {
+          if (cur.length > 0 && curW + atom.w > maxWidth) {
+            if (atom.kind === "text" && /^[，。！？、；：）》】”’,.!?;:]$/.test(atom.text) && curW + atom.w <= maxWidth + fontSize * 0.65) {
+              cur.push(atom);
+              curW += atom.w;
+              continue;
+            }
+            outLines.push({ width: curW, items: cur });
+            cur = [];
+            curW = 0;
+            if (atom.kind === "text" && /^\s+$/.test(atom.text)) continue;
+          }
+          cur.push(atom);
+          curW += atom.w;
+        }
+        if (cur.length > 0 || para.length === 0) {
+          outLines.push({ width: curW, items: cur });
+        }
+      }
+      return outLines;
+    }
+
+    function drawRichDescription(ctx, text, box, { maxFont = 38, minFont = 22, fontWeight = 500, energyIconImg = null, starIconImg = null } = {}) {
+      const paragraphs = tokenizeRichText(text);
+      let chosenSize = minFont;
+      let chosenLines = [];
+      for (let fs = maxFont; fs >= minFont; fs -= 2) {
+        const lines = layoutRichLines(ctx, paragraphs, box.w, fs, fontWeight);
+        const lineH = fs * 1.28;
+        if (lines.length * lineH <= box.h) {
+          chosenSize = fs;
+          chosenLines = lines;
+          break;
+        }
+        if (fs === minFont) {
+          chosenSize = minFont;
+          chosenLines = lines;
+        }
+      }
+
+      const lineH = chosenSize * 1.28;
+      const totalH = chosenLines.length * lineH;
+      let y = box.y + (box.h - totalH) / 2 + chosenSize * 0.5;
+      const iconSize = Math.round(chosenSize * 1.02);
+
+      ctx.save();
+      ctx.font = `${fontWeight} ${chosenSize}px ${FONT_UI}`;
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
+      ctx.shadowOffsetX = 2;
+      ctx.shadowOffsetY = 2;
+      ctx.shadowBlur = 2;
+
+      for (const line of chosenLines) {
+        let x = box.x + (box.w - line.width) / 2;
+        for (const item of line.items) {
+          if (item.kind === "icon") {
+            const img = item.icon === "star" ? starIconImg : energyIconImg;
+            if (img) {
+              ctx.drawImage(img, x + 1, y - iconSize / 2, iconSize, iconSize);
+            } else {
+              ctx.fillStyle = item.icon === "star" ? "#87CEEB" : "#EFC851";
+              ctx.fillText(item.icon === "star" ? "★" : "⚡", x, y);
+            }
+            x += item.w;
+          } else {
+            ctx.fillStyle = item.color;
+            ctx.fillText(item.text, x, y);
+            x += item.w;
+          }
+        }
+        y += lineH;
+      }
+      ctx.restore();
+    }
+
+    function drawStrokedText(ctx, text, x, y, { font, fill, stroke, strokeWidth, shadowColor = "rgba(0,0,0,0.3)", shadowOffset = 3, maxWidth = 0 } = {}) {
+      ctx.save();
+      ctx.font = font;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineJoin = "round";
+      ctx.miterLimit = 2;
+      if (shadowColor) {
+        ctx.shadowColor = shadowColor;
+        ctx.shadowOffsetX = shadowOffset;
+        ctx.shadowOffsetY = shadowOffset;
+        ctx.shadowBlur = 2;
+      }
+      if (stroke && strokeWidth > 0) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = strokeWidth;
+        if (maxWidth > 0) ctx.strokeText(text, x, y, maxWidth);
+        else ctx.strokeText(text, x, y);
+      }
+      ctx.shadowColor = "transparent";
+      ctx.fillStyle = fill;
+      if (maxWidth > 0) ctx.fillText(text, x, y, maxWidth);
+      else ctx.fillText(text, x, y);
+      ctx.restore();
+    }
+
+    function drawNinePatchHorizontal(ctx, img, x, y, w, h, leftPx, rightPx) {
+      const sw = img.width;
+      const sh = img.height;
+      const scaleY = h / sh;
+      const dl = Math.round(leftPx * scaleY);
+      const dr = Math.round(rightPx * scaleY);
+      const dm = Math.max(0, w - dl - dr);
+      const sm = Math.max(1, sw - leftPx - rightPx);
+      ctx.drawImage(img, 0, 0, leftPx, sh, x, y, dl, h);
+      if (dm > 0) ctx.drawImage(img, leftPx, 0, sm, sh, x + dl, y, dm, h);
+      ctx.drawImage(img, sw - rightPx, 0, rightPx, sh, x + dl + dm, y, dr, h);
+    }
+
+    function drawCover(ctx, img, x, y, w, h) {
+      const iw = img.width;
+      const ih = img.height;
+      const scale = Math.max(w / iw, h / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+      ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 5. Render One StS2 Card (1:1 scenes/cards/card.tscn @ 2x = 680x920)
+    // =========================================================================
+    const STS2_FRAME_COLOR_MAP = {
+      ironclad: "red",
+      silent: "green",
+      defect: "blue",
+      necrobinder: "pink",
+      regent: "orange",
+      fool: "yellow",
+      colorless: "colorless",
+      curse: "curse",
+      status: "colorless",
+      event: "colorless",
+      token: "colorless",
+      quest: "quest",
+    };
+
+    const STS2_ENERGY_OUTLINE = {
+      ironclad: "#802020",
+      silent: "#1A6625",
+      defect: "#1D5673",
+      necrobinder: "#803367",
+      regent: "#803D0E",
+      quest: "#431E14",
+      fool: "#4D4A43",
+      colorless: "#4D4A43",
+      curse: "#4D4A43",
+      status: "#4D4A43",
+      event: "#4D4A43",
+      token: "#4D4A43",
+    };
+
+    const STS2_TITLE_OUTLINE = {
+      basic: "#4D4B40",
+      common: "#4D4B40",
+      token: "#4D4B40",
+      ancient: "#4D4B40",
+      uncommon: "#005C75",
+      rare: "#6B4B00",
+      curse: "#550B9E",
+      quest: "#7E3E15",
+      status: "#4F522F",
+      event: "#1B6131",
+    };
+
+    const TYPE_ZH = {
+      attack: "攻击",
+      skill: "技能",
+      power: "能力",
+      status: "状态",
+      curse: "诅咒",
+      quest: "任务",
+    };
+
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = 720;
+    outCanvas.height = 940;
+    const ctx = outCanvas.getContext("2d");
+
+    async function renderSts2Card(job) {
+      ctx.clearRect(0, 0, outCanvas.width, outCanvas.height);
+      const S = 2;
+      const cx = 376; // generous left margin so StarIcon & EnergyIcon never clip
+      const cy = 480;
+
+      const cardType = ["attack", "skill", "power", "quest"].includes(job.type) ? job.type : "skill";
+      const borderType = ["attack", "skill", "power"].includes(job.type) ? job.type : "skill";
+      const rarity = job.rarity || "common";
+      const isAncient = rarity === "ancient";
+      const frameColorKey = STS2_FRAME_COLOR_MAP[job.character] || "colorless";
+      const frameHsv = config.sts2.frameMaterials[frameColorKey] || config.sts2.frameMaterials.colorless;
+      const bannerMatKey = config.sts2.bannerMaterials[rarity] ? rarity : "common";
+      const bannerHsv = config.sts2.bannerMaterials[bannerMatKey] || config.sts2.bannerMaterials.common;
+
+      const portraitImg = job.portraitUrl ? await loadImage(`${basePath}${job.portraitUrl}`) : null;
+      try {
+        // 1. Subtle drop shadow using frame silhouette
+      const shadowFrame = getSts2Sprite(
+        isAncient ? "card_frame_ancient_s" : `card_frame_${cardType}_s`,
+        "shadow",
+        { h: 1, s: 0, v: 0 },
+        [0, 0, 0, 0.28]
+      );
+      if (shadowFrame) {
+        ctx.drawImage(shadowFrame, cx - 138 * S, cy - 199 * S, 300 * S, 422 * S);
+      }
+
+      if (isAncient) {
+        // Ancient full-bleed layout
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(cx - 144 * S, cy - 205 * S, 288 * S, 410 * S, 22 * S);
+        ctx.clip();
+        if (portraitImg) {
+          drawCover(ctx, portraitImg, cx - 150 * S, cy - 211 * S, 300 * S, 422 * S);
+        } else {
+          ctx.fillStyle = "#262328";
+          ctx.fillRect(cx - 150 * S, cy - 211 * S, 300 * S, 422 * S);
+        }
+        ctx.restore();
+
+        const ancientBg = sts2Images.get(`ancient_text_bg_${borderType}`) || sts2Images.get("ancient_text_bg_skill");
+        if (ancientBg) {
+          ctx.save();
+          ctx.globalAlpha = 0.68;
+          ctx.drawImage(ancientBg, cx - 133 * S, cy - 22 * S, 264 * S, 203 * S);
+          ctx.restore();
+        }
+        const ancientBorder = sts2Images.get("ancient_card_border");
+        if (ancientBorder) {
+          ctx.drawImage(ancientBorder, cx - 154 * S, cy - 223 * S, 306 * S, 440 * S);
+        }
+        const ancientBanner = getSts2Sprite("ancient_banner", "none", null);
+        if (ancientBanner) {
+          ctx.drawImage(ancientBanner, cx - 163 * S, cy - 207 * S, 327 * S, 83 * S);
+        }
+      } else {
+        // Standard StS2 layout (exact scenes/cards/card.tscn Z-order & offsets)
+        // Portrait sits UNDER Frame so Frame's cutout masks it cleanly into attack/skill/power shape
+        if (portraitImg) {
+          drawCover(ctx, portraitImg, cx - 125 * S, cy - 168 * S, 250 * S, 190 * S);
+        } else {
+          ctx.fillStyle = "#2a2426";
+          ctx.fillRect(cx - 125 * S, cy - 168 * S, 250 * S, 190 * S);
+        }
+
+        const frameSprite = getSts2Sprite(`card_frame_${cardType}_s`, `f_${frameColorKey}`, frameHsv);
+        if (frameSprite) {
+          ctx.drawImage(frameSprite, cx - 150 * S, cy - 211 * S, 300 * S, 422 * S);
+        }
+
+        const portraitBorder = getSts2Sprite(`card_portrait_border_${borderType}_s`, `b_${bannerMatKey}`, bannerHsv);
+        if (portraitBorder) {
+          ctx.drawImage(portraitBorder, cx - 137.5 * S, cy - 164 * S, 275 * S, 210 * S);
+        }
+
+        const banner = getSts2Sprite("card_banner", `b_${bannerMatKey}`, bannerHsv);
+        if (banner) {
+          ctx.drawImage(banner, cx - 163 * S, cy - 207 * S, 327 * S, 83 * S);
+        }
+      }
+
+      // DescriptionLabel: (-122, 37) to (121, 173)
+      const inlineEnergyImg =
+        sts2Images.get(`inline_energy_${job.character}`) || sts2Images.get("inline_energy_colorless");
+      const inlineStarImg = sts2Images.get("inline_star");
+      drawRichDescription(
+        ctx,
+        job.description || "",
+        {
+          x: cx - 120 * S,
+          y: cy + 39 * S,
+          w: 240 * S,
+          h: 134 * S,
+        },
+        {
+          maxFont: 19 * S,
+          minFont: 11 * S,
+          fontWeight: 500,
+          energyIconImg: inlineEnergyImg,
+          starIconImg: inlineStarImg,
+        }
+      );
+
+      // TitleLabel: (-105, -204) to (105, -150)
+      const titleText = job.name_zh || job.name_en || job.id;
+      const titleLen = [...titleText].length;
+      const titleFontPx = titleLen <= 5 ? 25 * S : titleLen <= 7 ? 22 * S : titleLen <= 9 ? 19 * S : 16 * S;
+      const titleOutline = STS2_TITLE_OUTLINE[rarity] || STS2_TITLE_OUTLINE.common;
+      drawStrokedText(ctx, titleText, cx, cy - 175 * S, {
+        font: `700 ${titleFontPx}px ${FONT_UI}`,
+        fill: "#FFF6E2",
+        stroke: titleOutline,
+        strokeWidth: 10,
+        shadowColor: "rgba(0,0,0,0.28)",
+        shadowOffset: 3,
+        maxWidth: 216 * S,
+      });
+
+      // TypePlaque + TypeLabel: NinePatchRect at y=1..38, width = max(textW + 17, 61)
+      const typeText = TYPE_ZH[job.type] || "技能";
+      ctx.font = `700 ${16 * S}px ${FONT_UI}`;
+      const typeTextW = ctx.measureText(typeText).width;
+      const plaqueW = Math.max(typeTextW + 17 * S, 61 * S);
+      const plaqueH = 37 * S;
+      const plaqueX = cx - plaqueW / 2;
+      const plaqueY = cy + 1 * S;
+      const plaqueImg = getSts2Plaque(bannerMatKey, bannerHsv);
+      if (plaqueImg) {
+        drawNinePatchHorizontal(ctx, plaqueImg, plaqueX, plaqueY, plaqueW, plaqueH, 13, 12);
+      }
+      ctx.save();
+      ctx.font = `700 ${16 * S}px ${FONT_UI}`;
+      ctx.fillStyle = "rgba(0, 0, 0, 0.78)";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(typeText, cx, plaqueY + plaqueH / 2 + 1);
+      ctx.restore();
+
+      // EnergyIcon + EnergyLabel: (-166, -227) to (-102, -163) (64x64)
+      const hasCost = job.cost !== null && job.cost !== undefined && (job.cost === "X" || job.cost === -1 || Number(job.cost) >= 0);
+      if (hasCost) {
+        const energyEx = cx - 166 * S;
+        const energyEy = cy - 227 * S;
+        const energySize = 64 * S;
+        if (job.character === "fool" && sts2Images.has("energy_fool")) {
+          ctx.drawImage(sts2Images.get("energy_fool"), energyEx, energyEy, energySize, energySize);
+        } else {
+          const eKey = config.sts2.sprites[`energy_${job.character}`]
+            ? `energy_${job.character}`
+            : "energy_colorless";
+          const eSprite = getSts2Sprite(eKey, "raw", null);
+          if (eSprite) {
+            ctx.drawImage(eSprite, energyEx, energyEy, energySize, energySize);
+          }
+        }
+        const costLabel = job.cost === -1 || String(job.cost).toUpperCase() === "X" ? "X" : String(job.cost);
+        drawStrokedText(ctx, costLabel, energyEx + energySize / 2, energyEy + energySize / 2 + 2, {
+          font: `800 ${32 * S}px ${FONT_UI}`,
+          fill: "#FFF6E2",
+          stroke: STS2_ENERGY_OUTLINE[job.character] || "#4D4A43",
+          strokeWidth: 12,
+          shadowColor: "rgba(0,0,0,0.28)",
+          shadowOffset: 3,
+        });
+      }
+
+      // StarIcon + StarLabel (Regent star cost): (-186, -189) to (-128, -131)
+      if (job.star_cost !== null && job.star_cost !== undefined && job.star_cost !== "") {
+        const starImg = sts2Images.get("energy_star");
+        const sx = cx - 186 * S;
+        const sy = cy - 189 * S;
+        const ssize = 58 * S;
+        if (starImg) {
+          ctx.drawImage(starImg, sx, sy, ssize, ssize);
+        }
+        drawStrokedText(ctx, String(job.star_cost), sx + ssize / 2, sy + ssize / 2 + 1, {
+          font: `800 ${22 * S}px ${FONT_UI}`,
+          fill: "#FFF6E2",
+          stroke: "#175561",
+          strokeWidth: 9,
+          shadowColor: "rgba(0,0,0,0.28)",
+          shadowOffset: 2,
+        });
+      }
+      } finally {
+        if (portraitImg) portraitImg.close?.();
+      }
+    }
+
+    // =========================================================================
+    // 6. Render One StS1 Card (1:1 cardui.atlas 1024px native sprites -> 680x920)
+    // =========================================================================
+    const STS1_COLOR_MAP = {
+      ironclad: "red",
+      silent: "green",
+      defect: "blue",
+      watcher: "purple",
+      colorless: "colorless",
+      curse: "black",
+      status: "colorless",
+      special: "colorless",
+    };
+
+    const STS1_ORB_MAP = {
+      ironclad: "1024/card_red_orb",
+      silent: "1024/card_green_orb",
+      defect: "1024/card_blue_orb",
+      watcher: "1024/card_purple_orb",
+    };
+
+    function drawSts1Region(regionName, scale, ox, oy) {
+      const r = config.sts1?.regions?.[regionName];
+      if (!r) return false;
+      const pageImg = sts1Pages.get(r.page);
+      if (!pageImg) return false;
+      // LibGDX atlas offset is from bottom-left of orig(1024x1024)
+      const destX = ox + r.offsetX * scale;
+      const destY = oy + (r.origH - r.offsetY - r.h) * scale;
+      ctx.drawImage(pageImg, r.x, r.y, r.w, r.h, destX, destY, r.w * scale, r.h * scale);
+      return true;
+    }
+
+    async function renderSts1Card(job) {
+      ctx.clearRect(0, 0, outCanvas.width, outCanvas.height);
+      const scale = 0.96;
+      const ox = (outCanvas.width - 1024 * scale) / 2;
+      const oy = (outCanvas.height - 1024 * scale) / 2 - 14;
+
+      const s1Color = STS1_COLOR_MAP[job.character] || "colorless";
+      const s1Type = ["attack", "skill", "power"].includes(job.type) ? job.type : "skill";
+      const s1Rarity = job.rarity === "rare" ? "rare" : job.rarity === "uncommon" ? "uncommon" : "common";
+
+      // 1. Background card frame
+      const bgCandidates = [
+        `1024/bg_${s1Type}_${s1Color}`,
+        `1024/bg_skill_${s1Color}`,
+        `1024/bg_${s1Type}_colorless`,
+        "1024/bg_skill_colorless",
+      ];
+      for (const key of bgCandidates) {
+        if (drawSts1Region(key, scale, ox, oy)) break;
+      }
+
+      // 2. Portrait (500x380 native 1024Portraits centered at 512, 360 in 1024 space)
+      const portraitImg = job.portraitUrl ? await loadImage(`${basePath}${job.portraitUrl}`) : null;
+      if (portraitImg) {
+        try {
+          const pw = 500 * scale;
+          const ph = 380 * scale;
+          const px = ox + 512 * scale - pw / 2;
+          const py = oy + 365 * scale - ph / 2;
+          ctx.save();
+          if (s1Type === "power") {
+            ctx.beginPath();
+            ctx.ellipse(ox + 512 * scale, oy + 360 * scale, 224 * scale, 185 * scale, 0, 0, Math.PI * 2);
+            ctx.clip();
+          } else if (s1Type === "attack") {
+            ctx.beginPath();
+            ctx.moveTo(px + 8, py + 4);
+            ctx.lineTo(px + pw - 8, py + 4);
+            ctx.lineTo(px + pw - 8, py + ph - 58 * scale);
+            ctx.lineTo(ox + 512 * scale, py + ph + 10 * scale);
+            ctx.lineTo(px + 8, py + ph - 58 * scale);
+            ctx.closePath();
+            ctx.clip();
+          } else {
+            ctx.beginPath();
+            ctx.rect(px + 8, py + 4, pw - 16, ph - 12);
+            ctx.clip();
+          }
+          drawCover(ctx, portraitImg, px, py, pw, ph);
+          ctx.restore();
+        } finally {
+          portraitImg.close?.();
+        }
+      }
+
+      // 3. Portrait frame + Type plaque + Top banner
+      drawSts1Region(`1024/frame_${s1Type}_${s1Rarity}`, scale, ox, oy);
+      drawSts1Region(`1024/${s1Rarity}_left`, scale, ox, oy);
+      drawSts1Region(`1024/${s1Rarity}_center`, scale, ox, oy);
+      drawSts1Region(`1024/${s1Rarity}_right`, scale, ox, oy);
+      drawSts1Region(`1024/banner_${s1Rarity}`, scale, ox, oy);
+
+      // 4. Title text
+      const titleText = job.name_zh || job.name_en || job.id;
+      const titleLen = [...titleText].length;
+      const titleFontPx = titleLen <= 5 ? 48 : titleLen <= 7 ? 42 : titleLen <= 9 ? 36 : 30;
+      drawStrokedText(ctx, titleText, ox + 512 * scale, oy + 194 * scale, {
+        font: `700 ${titleFontPx}px ${FONT_UI}`,
+        fill: "#FFF6E2",
+        stroke: "#2C2520",
+        strokeWidth: 9,
+        shadowColor: "rgba(0,0,0,0.45)",
+        shadowOffset: 3,
+        maxWidth: 440 * scale,
+      });
+
+      // 5. Type text on plaque
+      const typeText = TYPE_ZH[job.type] || "技能";
+      ctx.save();
+      ctx.font = `700 ${Math.round(30 * scale)}px ${FONT_UI}`;
+      ctx.fillStyle = "#2A2420";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(typeText, ox + 512 * scale, oy + 551 * scale);
+      ctx.restore();
+
+      // 6. Description text
+      const inlineEnergyImg =
+        sts2Images.get(`inline_energy_${job.character}`) || sts2Images.get("inline_energy_colorless");
+      drawRichDescription(
+        ctx,
+        job.description || "",
+        {
+          x: ox + 266 * scale,
+          y: oy + 602 * scale,
+          w: 492 * scale,
+          h: 274 * scale,
+        },
+        {
+          maxFont: 36,
+          minFont: 21,
+          fontWeight: 500,
+          energyIconImg: inlineEnergyImg,
+          starIconImg: null,
+        }
+      );
+
+      // 7. Energy orb (top-left of card)
+      const hasCost = job.cost !== null && job.cost !== undefined && (job.cost === "X" || job.cost === -1 || Number(job.cost) >= 0);
+      if (hasCost) {
+        const orbKey = STS1_ORB_MAP[job.character] || "1024/card_colorless_orb";
+        const orbReg = config.sts1?.regions?.[orbKey];
+        if (orbReg && sts1Pages.has(orbReg.page)) {
+          const orbCx = ox + 215 * scale;
+          const orbCy = oy + 135 * scale;
+          const orbSize = 152 * scale;
+          const pageImg = sts1Pages.get(orbReg.page);
+          ctx.drawImage(
+            pageImg,
+            orbReg.x,
+            orbReg.y,
+            orbReg.w,
+            orbReg.h,
+            orbCx - (orbReg.w * scale) / 2,
+            orbCy - (orbReg.h * scale) / 2,
+            orbReg.w * scale,
+            orbReg.h * scale
+          );
+          const costLabel = job.cost === -1 || String(job.cost).toUpperCase() === "X" ? "X" : String(job.cost);
+          drawStrokedText(ctx, costLabel, orbCx, orbCy + 2, {
+            font: `800 ${Math.round(68 * scale)}px ${FONT_UI}`,
+            fill: "#FFF6E2",
+            stroke: "#2C1B14",
+            strokeWidth: 11,
+            shadowColor: "rgba(0,0,0,0.45)",
+            shadowOffset: 3,
+          });
+        }
+      }
+    }
+
+    // =========================================================================
+    // 7. Batch Processing Loop
+    // =========================================================================
+    const jobs = await (await fetch(`${basePath}/jobs.json`)).json();
+    logStatus(`Rendering ${jobs.length} unique card images...`);
+    let done = 0;
+    let errors = 0;
+
+    for (const job of jobs) {
+      try {
+        if (job.game === "sts2") {
+          await renderSts2Card(job);
+        } else {
+          await renderSts1Card(job);
+        }
+        const blob = await new Promise((resolve) => outCanvas.toBlob(resolve, "image/png"));
+        const res = await fetch(`${basePath}/upload/${encodeURIComponent(job.render_hash)}`, {
+          method: "POST",
+          headers: { "Content-Type": "image/png" },
+          body: blob,
+        });
+        if (!res.ok) errors++;
+      } catch (e) {
+        errors++;
+        logStatus(`ERR ${job.uid}: ${e.message}`);
+      }
+      done++;
+      if (done % 50 === 0 || done === jobs.length) {
+        logStatus(`Progress: ${done}/${jobs.length} (errors=${errors})`);
+      }
+    }
+
+    await fetch(`${basePath}/done`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ok: true, done, errors }),
+    });
+  } catch (err) {
+    await fetch(`${basePath}/done`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ok: false, error: err?.stack || err?.message || String(err) }),
+    }).catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

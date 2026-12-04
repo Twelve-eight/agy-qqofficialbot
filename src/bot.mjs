@@ -59,6 +59,7 @@ import {
   writeProtectedMemoryFile,
 } from "./storage-guards.mjs";
 import { createWebFetcher } from "./web-fetch.mjs";
+import { createStsMemePlugin, isStsCommandText } from "./plugins/sts-meme/index.mjs";
 
 // QQ Bot Gateway intent bit for Group + C2C events only (excludes PUBLIC_GUILD_MESSAGES & DIRECT_MESSAGE; fixes N2)
 export const GROUP_AND_C2C_INTENT = 1 << 25;
@@ -83,7 +84,7 @@ export class FatalConfigError extends Error {
   }
 }
 
-export function isSlashCommandText(text) {
+export function isSlashCommandText(text, { stsMemeEnabled = false } = {}) {
   return (
     text === "/reset" ||
     text === "/new" ||
@@ -95,7 +96,8 @@ export function isSlashCommandText(text) {
     text === "/link" ||
     text === "/nick" ||
     text.startsWith("/nick ") ||
-    LINK_CONSUME_RE.test(text)
+    LINK_CONSUME_RE.test(text) ||
+    (stsMemeEnabled && isStsCommandText(text))
   );
 }
 
@@ -423,9 +425,9 @@ export async function createBotApp(options = {}) {
   const PKG_VERSION = (() => {
     try {
       const pkgPath = new URL("../package.json", import.meta.url);
-      return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.2.2";
+      return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.3.0";
     } catch {
-      return "1.2.2";
+      return "1.3.0";
     }
   })();
 
@@ -1125,6 +1127,9 @@ export async function createBotApp(options = {}) {
     if (!msgId) return { duplicate: false, upgraded: false };
     const prev = seenMessages.get(msgId);
     if (prev) {
+      if (prev.handledCommand) {
+        return { duplicate: true, upgraded: false };
+      }
       if (!prev.mentioned && wasMentioned) {
         prev.mentioned = true;
         prev.ts = now;
@@ -1132,8 +1137,19 @@ export async function createBotApp(options = {}) {
       }
       return { duplicate: true, upgraded: false };
     }
-    seenMessages.set(msgId, { ts: now, mentioned: Boolean(wasMentioned) });
+    seenMessages.set(msgId, { ts: now, mentioned: Boolean(wasMentioned), handledCommand: false });
     return { duplicate: false, upgraded: false };
+  }
+
+  function markMessageHandledCommand(msgId) {
+    if (!msgId) return;
+    const prev = seenMessages.get(msgId);
+    if (prev) {
+      prev.handledCommand = true;
+      prev.ts = Date.now();
+    } else {
+      seenMessages.set(msgId, { ts: Date.now(), mentioned: true, handledCommand: true });
+    }
   }
 
   function isBotMentioned(msg) {
@@ -1647,7 +1663,18 @@ export async function createBotApp(options = {}) {
     refSaveTimer.unref?.();
   }
 
-  function recordRefEntry({ msgIdx, messageId, chatKey, senderName, personId, isBot, text, files, ts }) {
+  function recordRefEntry({
+    msgIdx,
+    messageId,
+    chatKey,
+    senderName,
+    personId,
+    isBot,
+    text,
+    files,
+    suppressAttachments = false,
+    ts,
+  }) {
     const cleanIdx = typeof msgIdx === "string" ? msgIdx.trim() : "";
     const cleanMid = typeof messageId === "string" ? messageId.trim() : "";
     if (!cleanIdx && !cleanMid) return;
@@ -1668,6 +1695,7 @@ export async function createBotApp(options = {}) {
       if (cleanIdx) existing.msgIdx = cleanIdx;
       if (cleanMid) existing.messageId = cleanMid;
       if (cleanText && !existing.text) existing.text = cleanText;
+      if (suppressAttachments) existing.suppressAttachments = true;
       if (cleanFiles.length > 0 && (!existing.files || existing.files.length === 0)) existing.files = cleanFiles;
       if (existing.msgIdx) refByMsgIdx.set(existing.msgIdx, existing);
       if (existing.messageId) refByMessageId.set(existing.messageId, existing);
@@ -1684,6 +1712,7 @@ export async function createBotApp(options = {}) {
       isBot: !!isBot,
       text: cleanText,
       files: cleanFiles,
+      ...(suppressAttachments ? { suppressAttachments: true } : {}),
       ts: Number(ts || Date.now()),
     };
     refIndexList.push(entry);
@@ -1729,7 +1758,7 @@ export async function createBotApp(options = {}) {
     const existingFiles = (stored?.files || []).filter((f) => f && f.path && fs.existsSync(f.path));
 
     let downloadedElFiles = [];
-    if (elAttachments.length > 0 && existingFiles.length === 0) {
+    if (elAttachments.length > 0 && existingFiles.length === 0 && !stored?.suppressAttachments) {
       const dlKey = `quote_${(msg.messageId || refKey || Date.now()).toString().slice(-12)}`;
       downloadedElFiles = await downloadAttachments(elAttachments, dlKey, inboxDir);
     }
@@ -1793,6 +1822,16 @@ export async function createBotApp(options = {}) {
   const MEMORY_SAVE_TOOLS = new Set(["mw"]);
   const DIGEST_TOOLS = new Set();
 
+  // Optional Slay the Spire (StS1 + StS2) "（卡牌名）了" 0-token meme plugin (disabled by default)
+  const stsMemePlugin = createStsMemePlugin({
+    env: runtimeEnv,
+    dataDir: DATA_DIR,
+    botName: BOT_NAME,
+    logger,
+    catalog: options.stsMemeCatalog || null,
+    randomFn: options.stsMemeRandomFn,
+  });
+
   const handleMcpToolCall = createMcpToolDispatcher({
     botName: BOT_NAME,
     activeTurns,
@@ -1819,6 +1858,7 @@ export async function createBotApp(options = {}) {
     extractRefIdxFromSendResp,
     recordRefEntry,
     appendHistory,
+    stsMemePlugin,
     log: logger.log,
     logWarn: logger.warn,
   });
@@ -2808,7 +2848,7 @@ export async function createBotApp(options = {}) {
   }
 
   async function handleSlashCommand({ rawText, chatKey, groupId = "", msg, person, primarySenderId, isOwner }) {
-    if (!isSlashCommandText(rawText)) return false;
+    if (!isSlashCommandText(rawText, { stsMemeEnabled: stsMemePlugin.enabled })) return false;
 
     if (!isOwner) {
       const cmdRl = commandLimiter.checkAndRecord(chatKey, primarySenderId);
@@ -2881,7 +2921,8 @@ export async function createBotApp(options = {}) {
           `触发策略: 仅 @${BOT_NAME} 回答；${idlePolicySummary} | 私聊LLM: ${C2C_LLM_MODE}\n` +
           `压缩策略: >= ${Math.floor(IDLE_ROTATE_TOKENS / 1000)}k 且空闲 >= ${Math.floor(IDLE_ROTATE_MS / 1000)}s 自动写记忆换新（硬上限 ${Math.floor(COMPACT_TOKENS / 1000)}k）\n` +
           `当前积压: 闲聊 ${idleBuffered} 条 / 待答@ ${directQueued} 条 | 上轮上下文: ${Math.floor((rec.lastInputTokens || 0) / 1000)}k\n` +
-          `memory: ${memBytes} B | 表情包库存: ${vault.data.items.length} 张 | 会话: ${rec.conversationId || "(新会话)"}`
+          `memory: ${memBytes} B | 表情包库存: ${vault.data.items.length} 张 | 会话: ${rec.conversationId || "(新会话)"}` +
+          (stsMemePlugin.enabled ? `\n塔言塔语插件: ${stsMemePlugin.getStatusLine(chatKey)}` : "")
       );
       return true;
     }
@@ -2983,6 +3024,20 @@ export async function createBotApp(options = {}) {
       return true;
     }
 
+    if (stsMemePlugin.enabled && stsMemePlugin.isCommand(rawText)) {
+      return stsMemePlugin.handleCommand({
+        rawText,
+        chatKey,
+        msg,
+        isOwner,
+        bot,
+        checkAndRecordSend,
+        recordRefEntry,
+        appendHistory,
+        extractRefIdxFromSendResp,
+      });
+    }
+
     return false;
   }
 
@@ -3042,7 +3097,7 @@ export async function createBotApp(options = {}) {
     // Drop unauthorized non-command C2C messages BEFORE touching people.json or downloading attachments (fixes M7)
     if (msg.kind === "c2c") {
       const allowC2cLlm = C2C_LLM_MODE === "all" || (C2C_LLM_MODE === "owner" && isOwner);
-      if (!allowC2cLlm && !isSlashCommandText(rawText)) {
+      if (!allowC2cLlm && !isSlashCommandText(rawText, { stsMemeEnabled: stsMemePlugin.enabled })) {
         logger.log(`[C2C_SKIP] mode=${C2C_LLM_MODE} sender=${redactIdForLog(primarySenderId)} (non-command ignored before profile write)`);
         return;
       }
@@ -3065,7 +3120,7 @@ export async function createBotApp(options = {}) {
       }
       const idx = pendingQueue.findIndex((x) => x.messageId === msg.messageId && x.chatKey === chatKey);
       if (idx >= 0) {
-        if (isSlashCommandText(rawText)) {
+        if (isSlashCommandText(rawText, { stsMemeEnabled: stsMemePlugin.enabled })) {
           pendingQueue.splice(idx, 1);
         } else {
           if (!isOwner) {
@@ -3106,7 +3161,13 @@ export async function createBotApp(options = {}) {
       const currentRawText = flightState?.upgraded ? flightState.rawText : rawText;
       const currentMsg = flightState?.upgraded ? { ...msg, replyTarget: currentReplyTarget } : msg;
 
-      const allowCommands = msg.kind === "c2c" || currentMentioned;
+      const allowCommands =
+        msg.kind === "c2c" ||
+        currentMentioned ||
+        (stsMemePlugin.enabled &&
+          msg.kind === "group" &&
+          stsMemePlugin.allowUnmentionedCmd &&
+          stsMemePlugin.isCommand(currentRawText));
       if (allowCommands) {
         const handled = await handleSlashCommand({
           rawText: currentRawText,
@@ -3117,7 +3178,10 @@ export async function createBotApp(options = {}) {
           primarySenderId,
           isOwner,
         });
-        if (handled) return;
+        if (handled) {
+          markMessageHandledCommand(msg.messageId);
+          return;
+        }
       }
 
       // Guard against exposed active /link codes in group messages (both unmentioned AND non-exact /link text; fixes N7, M4 & R4 M2)
@@ -3199,8 +3263,8 @@ export async function createBotApp(options = {}) {
       const effectiveReplyTarget = flightState?.upgraded ? flightState.replyTarget : msg.replyTarget;
       const effectiveRawText = flightState?.upgraded ? flightState.rawText : rawText;
 
-      if (flightState?.upgraded && !currentMentioned && isSlashCommandText(effectiveRawText)) {
-        await handleSlashCommand({
+      if (flightState?.upgraded && !currentMentioned && isSlashCommandText(effectiveRawText, { stsMemeEnabled: stsMemePlugin.enabled })) {
+        const handled = await handleSlashCommand({
           rawText: effectiveRawText,
           chatKey,
           groupId,
@@ -3209,6 +3273,7 @@ export async function createBotApp(options = {}) {
           primarySenderId,
           isOwner,
         });
+        if (handled) markMessageHandledCommand(msg.messageId);
         return;
       }
 
@@ -3291,6 +3356,39 @@ export async function createBotApp(options = {}) {
       });
 
       if (!effectiveDirectWake) {
+        if (stsMemePlugin.enabled && msg.kind === "group" && effectiveRawText) {
+          const memeRes = await stsMemePlugin.handlePassiveGroupMessage({
+            rawText: effectiveRawText,
+            chatKey,
+            msg: { ...msg, replyTarget: effectiveReplyTarget },
+            person,
+            bot,
+            checkAndRecordSend,
+            recordRefEntry,
+            appendHistory,
+            extractRefIdxFromSendResp,
+            now,
+          });
+          // Mirror the auto-program card reply as a concise text-only background entry (zero images)
+          if (memeRes?.triggered && memeRes.historyNote) {
+            pendingQueue.push({
+              chatKey,
+              kind: msg.kind,
+              replyTarget: effectiveReplyTarget,
+              messageId: memeRes.messageId || "",
+              personId: "bot",
+              personName: BOT_NAME,
+              isOwner: false,
+              rawText: memeRes.historyNote,
+              files: [],
+              quoted: null,
+              directWake: false,
+              isBareMention: false,
+              attachedPrior: [],
+              receivedAt: Date.now(),
+            });
+          }
+        }
         trimIdleBacklog(chatKey);
         const chatIdleCount = pendingQueue.filter((x) => x.chatKey === chatKey && !x.directWake).length;
         logger.log(
@@ -3355,6 +3453,7 @@ export async function createBotApp(options = {}) {
         fs.renameSync(tmp, HISTORY_JSON_FILE);
       } catch {}
     }
+    stsMemePlugin.flushSync();
     killActiveChild("SIGTERM");
     ac.abort();
     if (mcpServer) {
@@ -3404,6 +3503,7 @@ export async function createBotApp(options = {}) {
     peopleStore,
     linkManager,
     historyMap,
+    stsMemePlugin,
     runSandboxPreflight,
     handleSlashCommand,
     handleIncomingMessage,

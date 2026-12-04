@@ -1226,6 +1226,8 @@ export const REGISTERED_QQBOT_MCP_TOOLS = Object.freeze([
   "qq_list_stickers",
   "mw",
   "web_fetch",
+  "sts_search_cards",
+  "sts_send_card",
 ]);
 
 const SENSITIVE_HOME_TARGETS = Object.freeze([

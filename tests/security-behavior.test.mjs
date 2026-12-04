@@ -273,7 +273,7 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     .map((t) => t.name)
     .sort();
   assert.deepEqual([...REGISTERED_QQBOT_MCP_TOOLS].sort(), schemaToolNames);
-  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 11);
+  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 13);
 
   const allValidMcpAllows = REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`);
   const fullSafeDeny = [
@@ -697,7 +697,7 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
   );
   assert.deepEqual(emptyAllowAudit.errors, []);
   assert.ok(
-    emptyAllowAudit.warnings.some((w) => w.includes("missing 11 registered qqbot MCP tool") && w.includes("mcp(qqbot/mw)")),
+    emptyAllowAudit.warnings.some((w) => w.includes(`missing ${REGISTERED_QQBOT_MCP_TOOLS.length} registered qqbot MCP tool`) && w.includes("mcp(qqbot/mw)")),
     "empty permissions.allow must warn about all missing registered MCP tools"
   );
 

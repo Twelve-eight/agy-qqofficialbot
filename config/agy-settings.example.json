@@ -12,7 +12,9 @@
       "mcp(qqbot/mw)",
       "mcp(qqbot/qq_save_sticker)",
       "mcp(qqbot/qq_list_stickers)",
-      "mcp(qqbot/web_fetch)"
+      "mcp(qqbot/web_fetch)",
+      "mcp(qqbot/sts_search_cards)",
+      "mcp(qqbot/sts_send_card)"
     ],
     "deny": [
       "read_url(localhost)",

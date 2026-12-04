@@ -2,6 +2,23 @@
 
 All notable changes to `agy-qqofficialbot` are documented in this file.
 
+## [1.3.0] - 2026-12-04
+
+Adds an optional built-in Slay the Spire (StS1 + StS2 multi-version, including Fool) `"（卡牌名）了"` meme plugin, two new MCP card tools, and an offline local card builder/renderer (strictly zero proprietary game assets in Git):
+
+### Added
+- **Optional Slay the Spire Meme Plugin (`src/plugins/sts-meme/*`, disabled by default via `STS_MEME_ENABLED=0`)**:
+  - **0-Token Group Auto-Trigger**: Reversed Trie anchored at `了` for bounded longest-match-first matching (`O(count(了) × maxLen)`, zero ReDoS), everyday-word blacklist, compound-`了` exclusions (`了解`/`了不起`/`了结`), curated aliases, per-group enable switch, CAS-protected cooldown, probability, custom whitelist/blacklist, and per-group trigger/user rankings (`BOT_DATA_DIR/sts-meme/state.json`).
+  - **Multi-Version `/sts` Command Suite**: `/sts <card> [--version v0.xxx.x]` (defaults to latest; strictly isolates historical images so historical queries never fall back to generic latest images), `/sts versions`, `/sts rank`, `/sts stats`, `/sts list`, and owner-only `/sts on|off|cd|prob|mode|ban|unban|allow|unallow`.
+  - **Strict Text-Only Context Replacement**: Auto-program, `/sts`, and LLM card replies write ONLY concise plain-text notes into `history`, `ref-index.json`, and the mirrored `pendingQueue` background item with `files: []` and `suppressAttachments: true`, preventing card images from ever entering LLM context even when later quoted by group members.
+- **Two New MCP Tools (`sts_search_cards`, `sts_send_card`; 13 total in `REGISTERED_QQBOT_MCP_TOOLS`)**:
+  - `sts_search_cards` (read-only, placed ahead of send-quota and `allowSend` gates) searches by Chinese/English name, alias, character, description, `game`, and `version`.
+  - `sts_send_card` resolves and sends a card image in a single tool call (omit `caption` to send a pure card image just like a sticker, or add a short caption).
+- **Offline Multi-Version Builder & Local Card Renderer (`scripts/build-sts-cards.mjs`, `scripts/sts-card-renderer.html`)**:
+  - Builds multi-version StS2 catalogs and local StS1/StS2 card images strictly into gitignored `data/sts-meme/` from the operator's own local game files and open versioned JSON snapshots, with content-addressed `by-hash/<render_hash>.png` deduplication and minimal placeholder `config/sts-cards.example.json`.
+- **Hardening & Tests (`tests/sts-meme.test.mjs`, `STS1`–`STS6`)**:
+  - Addressed all Goldfish R1 audit findings (`M1`–`M7`, `m1`–`m7`): read-only `sts_search_cards` gate ordering, top-level `sendText` `id` + `sendImage` `message.ext_info.ref_idx` extraction, `role: "bot"` consistency, quoted card attachment suppression, directory-creating sequence-tracked atomic store writes, read-only store peek with LRU caps, CAS cooldown release, dual-event `/sts` deduplication, renderer child-exit/HTTP guards, strict `--versions` validation, and clean-room shader wording.
+
 ## [1.2.2] - 2026-12-03
 
 Addresses all Round 4 review findings (R4-1 – R4-4):

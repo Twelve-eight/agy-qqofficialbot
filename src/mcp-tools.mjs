@@ -1,5 +1,6 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { formatCardHistoryNote, formatCardText } from "./plugins/sts-meme/responder.mjs";
 import {
   chunkTextSafe,
   detectImageExtByMagic,
@@ -201,6 +202,40 @@ export function buildMcpToolsSchema({
         required: ["turn_id", "url"],
       },
     },
+    {
+      name: "sts_search_cards",
+      description:
+        "Search Slay the Spire (StS1 & StS2) cards by Chinese/English name, alias, character (e.g. 愚者/铁甲战士), or effect text. Use before sts_send_card when picking a fitting card meme by topic or checking historical patch versions.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          query: { type: "string", description: "Card name, alias, character, or effect keyword to search (empty lists stats & versions)." },
+          game: { type: "string", enum: ["all", "sts1", "sts2"], description: "Optional game filter (default: all, prefers latest sts2)." },
+          version: { type: "string", description: "Optional historical StS2 version tag such as v0.113.1 (default: latest)." },
+          limit: { type: "integer", description: "Max results to return (1-20, default 10).", minimum: 1, maximum: 20 },
+        },
+        required: ["turn_id"],
+      },
+    },
+    {
+      name: "sts_send_card",
+      description:
+        "Send a Slay the Spire (StS1/StS2) card image directly to the QQ chat in one call — just like sending a sticker. Accepts Chinese name, English name, alias, or uid. Omit caption to send a pure card image.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          card: { type: "string", description: "Card name (e.g. '偏差认知', '万事无忧', 'Biased Cognition'), alias, or uid." },
+          game: { type: "string", enum: ["sts1", "sts2"], description: "Optional game override when a card exists in both StS1 and StS2 (default: sts2)." },
+          version: { type: "string", description: "Optional historical StS2 version tag such as v0.113.1 (default: latest)." },
+          chat: { type: "string", description: "Optional target channel key authorized in this turn." },
+          reply_index: { type: "integer", description: "Optional 1-based index within that channel's direct-@ list.", minimum: 1 },
+          caption: { type: "string", description: "Optional short text caption; omit to send only the card image." },
+        },
+        required: ["turn_id", "card"],
+      },
+    },
   ];
 }
 
@@ -236,6 +271,7 @@ export function createMcpToolDispatcher({
   extractRefIdxFromSendResp,
   recordRefEntry,
   appendHistory,
+  stsMemePlugin = null,
   validateRemoteUrl = (u) => resolveAndValidatePublicUrl(u, { httpsOnly: true }),
   log = (...a) => console.log(...a),
   logWarn = (...a) => console.warn(...a),
@@ -325,6 +361,18 @@ export function createMcpToolDispatcher({
 
     if (name === "qq_list_stickers") {
       return listStickers({ chatKey: turn.defaultChatKey, query: args.query, limit: args.limit });
+    }
+
+    if (name === "sts_search_cards") {
+      if (!stsMemePlugin?.enabled) {
+        return { ok: false, error: "STS meme plugin is disabled (set STS_MEME_ENABLED=1)." };
+      }
+      return stsMemePlugin.searchCardsForMcp({
+        query: typeof args.query === "string" ? args.query : "",
+        game: typeof args.game === "string" ? args.game : "",
+        version: typeof args.version === "string" ? args.version : "",
+        limit: args.limit,
+      });
     }
 
     if (name === "web_fetch") {
@@ -631,6 +679,110 @@ export function createMcpToolDispatcher({
       }
       log(`[MCP] ${name} chat=${chatKey} mid=${mid} sentCount=${turn.sentCount}`);
       return { ok: true, chat: chatKey, message_id: mid, sent_count: turn.sentCount };
+    }
+
+    if (name === "sts_send_card") {
+      if (!stsMemePlugin?.enabled) {
+        return { ok: false, error: "STS meme plugin is disabled (set STS_MEME_ENABLED=1)." };
+      }
+      const cardQuery = typeof args.card === "string" ? args.card.trim() : "";
+      if (!cardQuery) throw new Error("Missing required parameter: card");
+
+      const target = pickReplyTarget(ch, args.reply_index);
+
+      const resolved = await stsMemePlugin.resolveCardForMcp({
+        cardQuery,
+        game: typeof args.game === "string" ? args.game : "",
+        version: typeof args.version === "string" ? args.version : "",
+      });
+      if (!resolved.ok) {
+        return resolved;
+      }
+
+      // Reserve send slot synchronously BEFORE await (fixes M9)
+      if (turn.sentCount >= maxSendsPerTurn) {
+        throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
+      }
+      const rl = checkAndRecordSend(chatKey);
+      if (!rl.allowed) throw new Error(rl.reason);
+      turn.sentCount += 1;
+
+      const caption =
+        typeof args.caption === "string" && args.caption.trim()
+          ? args.caption.trim().slice(0, maxReplyChars)
+          : "";
+
+      let resp;
+      let sentImage = false;
+      try {
+        if (resolved.image && typeof bot.sendImage === "function") {
+          try {
+            resp = await bot.sendImage(
+              target,
+              { localPath: resolved.image.localPath },
+              caption ? { content: caption } : undefined
+            );
+            sentImage = true;
+          } catch (imgErr) {
+            logWarn(`[MCP] sts_send_card image failed, falling back to text: ${imgErr?.message || imgErr}`);
+            const fallbackText = formatCardText(resolved.card, { alternates: resolved.alternates });
+            resp = await bot.sendText(target, caption ? `${caption}\n${fallbackText}` : fallbackText);
+          }
+        } else {
+          const fallbackText = formatCardText(resolved.card, { alternates: resolved.alternates });
+          resp = await bot.sendText(target, caption ? `${caption}\n${fallbackText}` : fallbackText);
+        }
+      } catch (err) {
+        turn.sentCount = Math.max(0, turn.sentCount - 1);
+        throw err;
+      }
+
+      const mid = resp?.message?.id || resp?.id || "";
+      const refIdx = extractRefIdxFromSendResp(resp);
+      if (mid) turn.sentIds.push(`${chatKey}:${mid}`);
+      const historyNote = formatCardHistoryNote(resolved.card, {
+        sentImage,
+        source: "llm",
+        caption,
+      });
+
+      // Keep history & ref-index strictly text-only (`files: []`, `suppressAttachments: true`)
+      // so card images never enter LLM context even when later quoted by users.
+      recordRefEntry({
+        msgIdx: refIdx,
+        messageId: mid,
+        chatKey,
+        senderName: botName,
+        personId: "bot",
+        isBot: true,
+        text: historyNote,
+        files: [],
+        suppressAttachments: true,
+        ts: Date.now(),
+      });
+      await appendHistory(chatKey, {
+        ts: new Date().toISOString(),
+        tsMs: Date.now(),
+        role: "bot",
+        text: historyNote,
+        messageId: mid || undefined,
+      });
+
+      log(
+        `[MCP] sts_send_card chat=${chatKey} card=${resolved.card.uid} ver=${resolved.version || "latest"} img=${sentImage} mid=${mid} sentCount=${turn.sentCount}`
+      );
+      return {
+        ok: true,
+        chat: chatKey,
+        message_id: mid,
+        card_uid: resolved.card.uid,
+        card_name: resolved.card.name_zh || resolved.card.name_en,
+        game: resolved.card.game,
+        version: resolved.version || resolved.card.version || "latest",
+        sent_image: sentImage,
+        image_source: sentImage ? resolved.image?.source || null : null,
+        sent_count: turn.sentCount,
+      };
     }
 
     throw new Error(`Unknown tool: ${name}`);

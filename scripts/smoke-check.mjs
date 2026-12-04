@@ -30,17 +30,25 @@ for (const rel of [
   "src/mcp-tools.mjs",
   "src/web-fetch.mjs",
   "src/bot.mjs",
+  "src/plugins/sts-meme/defaults.mjs",
+  "src/plugins/sts-meme/catalog.mjs",
+  "src/plugins/sts-meme/store.mjs",
+  "src/plugins/sts-meme/responder.mjs",
+  "src/plugins/sts-meme/commands.mjs",
+  "src/plugins/sts-meme/index.mjs",
   "scripts/smoke-check.mjs",
   "scripts/sandbox-probe.mjs",
+  "scripts/build-sts-cards.mjs",
   "tests/security-behavior.test.mjs",
   "tests/bot-integration.test.mjs",
+  "tests/sts-meme.test.mjs",
 ]) {
   const syn = spawnSync(process.execPath, ["--check", path.join(ROOT, rel)], { encoding: "utf8" });
   check(`node --check ${rel}`, syn.status === 0, (syn.stderr || "").trim());
 }
 
 // 2. JSON validity, settings.json audit, MCP tool list sync & plugin.json validation
-for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.json"]) {
+for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.json", "config/sts-cards.example.json"]) {
   try {
     JSON.parse(fs.readFileSync(path.join(ROOT, rel), "utf8"));
     check(`JSON parse ${rel}`, true);
@@ -175,14 +183,24 @@ for (const rel of [
   "src/mcp-server.mjs",
   "src/mcp-tools.mjs",
   "src/web-fetch.mjs",
+  "src/plugins/sts-meme/defaults.mjs",
+  "src/plugins/sts-meme/catalog.mjs",
+  "src/plugins/sts-meme/store.mjs",
+  "src/plugins/sts-meme/responder.mjs",
+  "src/plugins/sts-meme/commands.mjs",
+  "src/plugins/sts-meme/index.mjs",
   "config/agy-settings.example.json",
+  "config/sts-cards.example.json",
   "config/mcp-register.example.sh",
   "config/system-prompt.example.txt",
   "deploy/agy-qqofficialbot.service.example",
   "scripts/smoke-check.mjs",
   "scripts/sandbox-probe.mjs",
+  "scripts/build-sts-cards.mjs",
+  "scripts/sts-card-renderer.html",
   "tests/security-behavior.test.mjs",
   "tests/bot-integration.test.mjs",
+  "tests/sts-meme.test.mjs",
 ]) {
   check(`file exists: ${rel}`, fs.existsSync(path.join(ROOT, rel)));
 }
