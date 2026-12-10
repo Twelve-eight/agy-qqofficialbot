@@ -26,6 +26,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildSafeChildEnv,
+  parseAgyAgent,
   parseAgyEffort,
   parseAgyMode,
   parseCsvSet,
@@ -385,6 +386,16 @@ export async function runSandboxProbeCli(opts = {}) {
   if (!parsedEffort.valid) {
     logger.error(`[PROBE FAIL] Invalid AGY_EFFORT="${envInput.AGY_EFFORT}" (must be low, medium, high, xhigh, or max).`);
     return 1;
+  }
+  const parsedAgent = parseAgyAgent(envInput.AGY_AGENT);
+  if (!parsedAgent.valid) {
+    logger.error(`[PROBE FAIL] ${parsedAgent.warning}`);
+    return 1;
+  }
+  if (parsedAgent.value) {
+    logger.log(
+      `[PROBE INFO] AGY_AGENT="${parsedAgent.value}" validated; active sandbox probe intentionally runs the base agent without --agent so terminal/JSON security checks remain deterministic.`
+    );
   }
   const agySkipPermissions = (envInput.AGY_SKIP_PERMISSIONS || "0").trim() === "1";
 

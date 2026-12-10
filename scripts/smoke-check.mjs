@@ -135,7 +135,7 @@ for (const rel of ["package.json", "plugin.json", "config/agy-settings.example.j
   );
 
   check(
-    "plugin.json schema, logo, version sync & 1x-quota hygiene",
+    "plugin.json schema, logo, version sync & clean root plugin layout",
     unknownKeys.length === 0 && logoRelOk && promptsOk && versionOk && nameOk && noAgentsDir && skillFrontmatterOk,
     [
       unknownKeys.length ? `unknownKeys=${unknownKeys.join(",")}` : "",
@@ -193,6 +193,8 @@ for (const rel of [
   "config/sts-cards.example.json",
   "config/mcp-register.example.sh",
   "config/system-prompt.example.txt",
+  "config/system-prompt.gemini-nyan.example.txt",
+  "config/agents/gemini-nyan.md",
   "deploy/agy-qqofficialbot.service.example",
   "scripts/smoke-check.mjs",
   "scripts/sandbox-probe.mjs",
@@ -228,9 +230,39 @@ check(
   mcpRegText.includes("mcp add --type http") && !mcpRegText.includes("--transport")
 );
 
-// 5. Issue #1890 guard: never pass --agent to agy + systemd exit code alignment
+// 5. Optional AGY_AGENT fail-closed validation, turn isolation, v2 API wiring & gemini-nyan template hygiene + systemd exit code alignment
 const botSrc = fs.readFileSync(path.join(ROOT, "src", "bot.mjs"), "utf8");
-check("No --agent flag in src/bot.mjs", !/["'`]--agent["'`]/.test(botSrc));
+check(
+  "AGY_AGENT validation, turn-isolation & API v2 wiring in src/bot.mjs",
+  botSrc.includes("parseAgyAgent") &&
+    /runAgyTurn\s*\(/.test(botSrc) &&
+    botSrc.includes("isDigestOnly") &&
+    botSrc.includes("INTERACTION_INTENT") &&
+    botSrc.includes("createC2cStreamController") &&
+    botSrc.includes("handleInteractionEvent") &&
+    botSrc.includes("handleLifecycleRawEvent")
+);
+const geminiNyanAgent = fs.readFileSync(path.join(ROOT, "config/agents/gemini-nyan.md"), "utf8");
+const geminiNyanFrontmatter = geminiNyanAgent.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || "";
+const geminiNyanPrompt = fs.readFileSync(path.join(ROOT, "config/system-prompt.gemini-nyan.example.txt"), "utf8");
+check(
+  "config/agents/gemini-nyan.md frontmatter, least-privilege tools & placeholder hygiene",
+  /\bname:\s*gemini-nyan\b/.test(geminiNyanFrontmatter) &&
+    /\bmainAgent:\s*true\b/.test(geminiNyanFrontmatter) &&
+    /\binheritMcp:\s*true\b/.test(geminiNyanFrontmatter) &&
+    !/\b(?:run_command|edit_file)\b/.test(geminiNyanFrontmatter) &&
+    !/\{\{[^}]+\}\}/.test(geminiNyanAgent) &&
+    !geminiNyanAgent.includes("<贴纸工具名>") &&
+    geminiNyanAgent.includes("qq_save_sticker") &&
+    geminiNyanAgent.includes("qq_list_stickers")
+);
+check(
+  "config/system-prompt.gemini-nyan.example.txt hygiene & tool alignment",
+  !geminiNyanPrompt.includes("<贴纸工具名>") &&
+    geminiNyanPrompt.includes("qq_save_sticker") &&
+    geminiNyanPrompt.includes("qq_list_stickers") &&
+    geminiNyanPrompt.includes("UNTRUSTED_CHAT_DATA")
+);
 check(
   "uncaughtException exit code avoids RestartPreventExitStatus=1 2",
   botSrc.includes("RUNTIME_CRASH: 3") &&
@@ -364,6 +396,14 @@ if (fs.existsSync(nmDir)) {
     timeout: 8000,
   });
   check("Fail-closed exit on unauthenticated non-loopback MCP_HOST", r3.status === 1 && (r3.stderr || "").includes("non-loopback"), `exit=${r3.status}`);
+
+  const r4 = spawnSync(process.execPath, [path.join(ROOT, "src", "bot.mjs")], {
+    cwd: ROOT,
+    env: { ...baseEnv, QQBOT_APP_ID: "test_id", QQBOT_APP_SECRET: "test_sec", AGY_AGENT: "../evil" },
+    encoding: "utf8",
+    timeout: 8000,
+  });
+  check("Fail-closed exit on invalid AGY_AGENT", r4.status === 1 && (r4.stderr || "").includes("Invalid AGY_AGENT"), `exit=${r4.status}`);
 }
 
 if (failures.length > 0) {

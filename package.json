@@ -32,6 +32,6 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "@tencent-connect/qqbot-nodejs": "^1.0.6"
+    "@tencent-connect/qqbot-nodejs": "^1.1.0"
   }
 }

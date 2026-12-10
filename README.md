@@ -8,13 +8,13 @@
 
 > **Sandboxed MCP bridge for Google Antigravity (`agy`) ↔ Tencent QQ Official Bot** · [English Documentation](README.en.md) · [Plugin Manifest](plugin.json) · [Setup Skill](skills/agy-qqofficialbot-setup/SKILL.md)
 >
-> **Antigravity Plugin（仅面向运维个人开发用户）**：仓库根目录提供官方标准 `plugin.json`、`assets/logo.svg` 与运维部署技能 `skills/agy-qqofficialbot-setup/SKILL.md`（不内置 `agents/` 自定义代理，保持 1× 标准配额）。请在你**个人开发 OS 用户**下通过官方 CLI 从干净源安装：`agy plugin install https://github.com/Twelve-eight/agy-qqofficialbot`（或单独克隆一份**不含 `.env` 与 `data/` 的干净目录**后执行 `agy plugin validate --strict <clean-dir> && agy plugin install <clean-dir>`）。**切勿对包含 `.env`/`data/`/`workspace/` 的运行中部署目录执行 `agy plugin install` 或软链至 `~/.gemini/config/plugins/`**；运行无头机器人的专用 OS 用户（如 `qqbot`）无需也不要安装此插件。
+> **Antigravity Plugin（仅面向运维个人开发用户）**：仓库根目录提供官方标准 `plugin.json`、`assets/logo.svg` 与运维部署技能 `skills/agy-qqofficialbot-setup/SKILL.md`（根目录保持干净，不自动向开发者全局环境挂载默认人格 Agent；可选人格模板统一置于 `config/agents/` 下供 `qqbot` 运行用户按需部署）。请在你**个人开发 OS 用户**下通过官方 CLI 从干净源安装：`agy plugin install https://github.com/Twelve-eight/agy-qqofficialbot`（或单独克隆一份**不含 `.env` 与 `data/` 的干净目录**后执行 `agy plugin validate --strict <clean-dir> && agy plugin install <clean-dir>`）。**切勿对包含 `.env`/`data/`/`workspace/` 的运行中部署目录执行 `agy plugin install` 或软链至 `~/.gemini/config/plugins/`**；运行无头机器人的专用 OS 用户（如 `qqbot`）无需也不要安装此插件。
 
 ## 核心特性
 
-- **100% 官方合规路径（1× 标准配额）**
-  - 仅调用官方 `agy` CLI（`--sandbox --output-format json --disable-slash-commands`），不逆向私有接口、不做多账号自动轮换。
-  - 严格不传 `--agent` 参数（避免自定义 Agent 配额放大），全部规范通过外部 `system-prompt.txt` 与 MCP 工具承载。
+- **100% 官方合规路径 + 可选 `--agent` 轮次物理隔离**
+  - 仅调用官方 `agy` CLI（`--sandbox --output-format json --disable-slash-commands`），不逆向私有接口、不做多账号自动轮换；对 `AGY_MODE`、`AGY_EFFORT`、`AGY_AGENT` 执行 Fail-Closed 启动与调用前正则/白名单校验。
+  - **互动轮挂载人格 / 后台轮跑纯净素体**：配置 `AGY_AGENT`（如 `gemini-nyan`）时，仅在正常 QQ 聊天互动轮追加 `--agent <AGY_AGENT>`；静默归档轮与 `mw` 记忆保存轮**强制不传 `--agent`**，防止角色口癖污染 `BOT_DATA_DIR/memories/` 与摘要。仓库内置开箱即用的「双子星（Gemini娘）」原生 Agent 模板（[config/agents/gemini-nyan.md](config/agents/gemini-nyan.md)）与免配 CLI 目录的纯提示词合集版（[config/system-prompt.gemini-nyan.example.txt](config/system-prompt.gemini-nyan.example.txt)）。
 - **默认按频道隔离（`SESSION_SCOPE=channel`）**
   - 每个群聊与私聊拥有**独立会话（`channel-sessions.json`）、独立工作子目录（`workspace/channels/<slug>/`）、独立 `inbox/`、独立 `stickers/` 与独立受托管长期记忆（存于工作区外的 `BOT_DATA_DIR/memories/<slug>.md`）**，每轮只处理单一频道。
   - 全量文本历史档案存于模型工作区之外的 `BOT_DATA_DIR/history/`；`qq_get_recent_messages` 强制校验当前 `turn_id` 授权频道（移除 `chat: "all"`），仅可通过显式 `CROSS_CHAT_READ_ALLOW` 策略表放行特定跨群读；`qq_recall_message` 校验单段安全 ID 与本频道机器人消息归属（防 API 路径穿越）；`channel` 模式下默认禁止跨频道读取共享 `AGY_BRAIN_DIR` 图片（`ALLOW_BRAIN_IMAGES=0`）。
@@ -24,13 +24,14 @@
   - **可选活跃大群精简（`PRUNE_IDLE_CHAT=1`）**：开启定时静默归档（发送与 `mw` 均禁用）、积压/前置条数上限与早期附件路径折叠。
   - **文件投递与防注入围栏**：完整 Prompt（含随机 `turn_id` 与用随机 nonce 围栏 `<<<UNTRUSTED_CHAT_DATA_...>>>` 包裹并清洗换行/控制字符的用户消息）写入 `0600` 权限的 `.turns/prompt-<rand>.txt`，CLI `-p` 仅传极短固定指针，彻底消除 Linux 128 KiB `E2BIG` 并避免聊天内容与 `turn_id` 暴露在 `ps` 命令行；执行结束立即删除临时文件，失败时群聊与私聊均返回明确提示而不静默丢消息。
   - **裸 `@` 关联前置 & 持久化引用解析（`ref-index.json`）**：按 `(频道, 发送者)` 保留近 180 秒最多 3 条前置消息；引用解析严格限定同频道，避免跨群引用串扰；inbox 滚动清理自动保护待处理与近期引用附件。
-- **13 个全鉴权 Streamable HTTP MCP 工具（`http://127.0.0.1:18791/mcp`）**
+- **16 个全鉴权 Streamable HTTP MCP 工具（`http://127.0.0.1:18791/mcp`）+ QQ API v2 进阶能力**
   - **HTTP 层**：强制校验 `Host` 头、`Origin`（存在时）与常数时间 `Authorization: Bearer` 令牌；回环地址未显式配置 `MCP_AUTH_TOKEN` 时自动持久化生成 `0600` 随机令牌至 `data/mcp-auth.token`；绑定非回环地址且未设 `MCP_AUTH_TOKEN` 时 Fail-Closed 拒绝启动；完整捕获畸形 JSON / `null` / `ECONNRESET` 避免崩溃。
-  - **工具层**：**全部 13 个工具均强制校验活跃 `turn_id` 与按轮次类型限定的能力白名单**（静默归档轮禁用全部工具；记忆保存轮仅放行 `mw`，禁用 `web_fetch` 与贴纸/发送/卡牌工具）。
+  - **工具层**：**全部 16 个工具均强制校验活跃 `turn_id` 与按轮次类型限定的能力白名单**（静默归档轮禁用全部工具；记忆保存轮仅放行 `mw`，禁用 `web_fetch` 与贴纸/发送/卡牌工具）。
   - `mw`：长期记忆存于模型工作区之外的 `BOT_DATA_DIR/memories/`（杜绝模型通过 `write_file` 绕过护栏），自动备份 `.bak`，内置防误清空护栏（旧文件 `>=400` 字符且缩短超过 `50%` 需显式 `confirm_shrink: true`），支持 `MEMORY_WRITE_POLICY=owner`（要求批次内全部提问者均为管理员），注入时使用每轮随机 nonce 围栏 `<<<UNTRUSTED_MEMORY_DATA_...>>>` 防静态闭合逃逸。
-  - `qq_send_image` / `qq_send_file`：均校验活跃工作区 `realpath` 白名单、拒绝内部文件（`memory.md`/`memory.md.bak`/`people.md`/`.turns/`/`BOT_DATA_DIR`），且 `qq_send_image` 强制验证真实图片魔数（jpg/png/gif/webp）。
+  - `qq_send_image` / `qq_send_voice` / `qq_send_video` / `qq_send_file`：均校验活跃工作区 `realpath` 白名单、拒绝内部文件（`memory.md`/`memory.md.bak`/`people.md`/`.turns/`/`BOT_DATA_DIR`）或校验公网 HTTPS URL 防 SSRF，并按类型强制验证魔数（图片 jpg/png/gif/webp；语音 silk/amr/wav/mp3；视频 mp4/mov/webm/avi/flv）。
   - `qq_generate_image`：受每轮（默认 `1`）与每日（默认 `20`）独立配额（即使 `send_to_qq=false` 也计入）及 `IMAGE_API_ALLOWED_MODELS` / `IMAGE_API_ALLOWED_SIZES` 白名单约束。
-  - `qq_send_text`：UTF-16 代理对安全切分（不劈断 emoji），超段截断时在末段追加截断提示并在返回值中显式报告 `truncated` 与 `dropped_chunks`。
+  - `qq_send_text`：UTF-16/ZWJ 代理对安全切分（不劈断 emoji），超段截断时在末段追加截断提示并在返回值中显式报告 `truncated` 与 `dropped_chunks`；支持可选 `QQ_SANITIZE_TEXT=1` 气泡净化、`QQ_MARKDOWN_SUPPORT=1` 原生 Markdown（`msg_type=2`，未开通权限时自动回退纯文本 `msg_type=0`）以及安全内联键盘 `buttons`（仅允许 `command` 与正则校验 `callback`，硬拦截 URL 跳转按钮，无权限自动降级）。
+  - **C2C 流式打字机、按钮交互回调、加群/加好友事件与 C2C 主动召回（全部默认关闭/按需开启）**：`C2C_STREAM_ENABLED=1` 通过 `agy --output-format stream-json` + `bot.openStream` 实现私聊实时打字机流式回复（失败自动回退纯文本，已调发送工具不重复发）；`INTERACTION_ENABLED=1` 订阅 `INTERACTION_CREATE`（`1 << 26`）安全处理按钮回调、赞踩反馈与清空会话；`rawEvent` 监听 `GROUP_ADD_ROBOT`/`GROUP_DEL_ROBOT`/`FRIEND_ADD`/`FRIEND_DEL`（可选被动欢迎语与内存队列清理）；`ALLOW_C2C_WAKEUP=1` 与管理员 `/wakeup <p_XX|user_openid> <消息>` 支持受每日配额约束的 C2C 30 天内召回（`is_wakeup=true`）。
   - `web_fetch`：逐跳 DNS 解析 + 完整 IPv4/IPv6 私网拦截 + 直连 `--resolve` 钉死 IP、`curl -q --max-filesize`、代理经 `--config -` 标准输入传递（不进 `ps`）、日志自动脱敏 URL 查询参数。
   - `sts_search_cards` / `sts_send_card`（启用 `STS_MEME_ENABLED=1` 时生效）：按卡名/职业/效果/历史版本检索并一步向群内发送《杀戮尖塔》一代/二代高清卡图（省略 `caption` 即单发纯卡图，如发表情包般省事；历史记录仅记纯文本摘要，不往后续上下文塞图片）。
 - **Fail-Closed 访问控制、防提权 `/link` 与安全前置检查**
@@ -38,7 +39,7 @@
   - `ALLOWED_GROUPS` 留空且未显式设置 `ALLOW_ALL_GROUPS=1` 时默认拒绝所有群聊；支持 `BLOCKED_OPENIDS` 与按 `(频道, 发送者)` 入站限流（默认 15s 冷却 / 20 次/小时，管理员豁免；对直接 `@`/私聊触发消息在下载附件与写入历史之前生效，未 `@` 群附件下载另受轻量每分钟频控保护）。
   - **`OWNER_OPENIDS` 仅直接比对原始 QQ 事件 ID**，永不信任可合并的 `person.identities`；管理员身份禁止参与 `/link` 合并；新增 `/myid` 便于首次部署获取本人原始 ID。
   - `/link` 改为**私聊生成 → 群聊消费**单向流程（群聊禁止明文发出绑定码），升级为 8 位 40-bit 高熵字符码（90 秒有效、用完即废、按发送者每小时限 5 次失败、误输格式亦被命令层拦截不落入 LLM/历史）；若在群内误未 `@机器人` 发出或被限流，码将自动作废并向创建者私聊告警，绑定成功后亦向创建者私聊发确认。
-  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、`permissions.allow` **无条件严格白名单仅放行已注册的 13 个 `mcp(qqbot/<tool>)`**、强制校验 `BOT_DATA_DIR`/`ENV_FILE`/`antigravity-oauth-token`/`AGY_CLI_HOME` 及 `~/.gemini/config`/`~/.ssh`/`~/.bashrc`/`~/.bash_profile`/`~/.bash_login`/`~/.profile`/`~/.zshrc`/`~/.config`/`~/.local` 的 `permissions.deny` 覆盖；缺失任一已注册 MCP 工具、Linux `read_file(/proc)` 或回环/元数据 `read_url(...)` 规则时显式打印 `[SANDBOX AUDIT WARN]` 告警），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
+  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、`permissions.allow` **无条件严格白名单仅放行已注册的 16 个 `mcp(qqbot/<tool>)`**、强制校验 `BOT_DATA_DIR`/`ENV_FILE`/`antigravity-oauth-token`/`AGY_CLI_HOME` 及 `~/.gemini/config`/`~/.ssh`/`~/.bashrc`/`~/.bash_profile`/`~/.bash_login`/`~/.profile`/`~/.zshrc`/`~/.config`/`~/.local` 的 `permissions.deny` 覆盖；缺失任一已注册 MCP 工具、Linux `read_file(/proc)` 或回环/元数据 `read_url(...)` 规则时显式打印 `[SANDBOX AUDIT WARN]` 告警），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
 
 ## 安全边界说明（重要）
 
@@ -58,7 +59,7 @@ QQ 群 / 私聊
    │ (QQ Official Bot WebSocket，直连不走代理)
    ▼
 agy-qqofficialbot (src/bot.mjs + security.mjs + storage-guards.mjs + pinned-fetch.mjs + mcp-server.mjs + mcp-tools.mjs + web-fetch.mjs)
-   ├── 本地鉴权 Streamable HTTP MCP Server (http://127.0.0.1:18791/mcp, Bearer + Host/Origin, 13 tools)
+   ├── 本地鉴权 Streamable HTTP MCP Server (http://127.0.0.1:18791/mcp, Bearer + Host/Origin, 16 tools)
    ├── 内部状态目录 (BOT_DATA_DIR, 0700, 置于模型工作区之外)
    │     ├── channel-sessions.json # 按频道独立会话 ID 与 token 计数（global 模式为 global-session.json）
    │     ├── memories/<slug>.md    # 按频道隔离的长期记忆（含 .bak，仅能经 mw 写入，global 模式为 global.md）
@@ -124,13 +125,25 @@ cp config/system-prompt.example.txt data/system-prompt.txt
 
 1. 参考 [config/agy-settings.example.json](config/agy-settings.example.json) 配置 `~/.gemini/antigravity-cli/settings.json`：
    - 保持 `enableTerminalSandbox: true`、`toolPermission: "proceed-in-sandbox"`；
-   - `permissions.allow` 无条件严格白名单，仅允许精确列出的 13 个 `mcp(qqbot/<tool>)`（缺失任一工具会打印 `[SANDBOX AUDIT WARN]` 告警，避免无头模式下工具静默因确认失败）；
+   - `permissions.allow` 无条件严格白名单，仅允许精确列出的 16 个 `mcp(qqbot/<tool>)`（缺失任一工具会打印 `[SANDBOX AUDIT WARN]` 告警，避免无头模式下工具静默因确认失败）；
    - 将示例中的 `permissions.deny` 替换为本机真实绝对路径（或 `~/` 路径），强制覆盖 `.env`、`BOT_DATA_DIR`、`antigravity-oauth-token`、`~/.gemini/antigravity-cli`、`~/.gemini/config`、`~/.ssh`、`~/.bashrc`、`~/.bash_profile`、`~/.bash_login`、`~/.profile`、`~/.zshrc`、`~/.config`、`~/.local`，并保留 `/proc`（Linux）及回环/元数据 `read_url(...)` 拒止规则（缺失时触发告警）。
 2. 先生成或设置 `MCP_AUTH_TOKEN`（首次启动会自动生成 `0600` 的 `data/mcp-auth.token`），再以实际运行用户注册带 Bearer 头的本地 MCP 服务：
    ```bash
    # agy 1.5.x 要求 --type 与 --header 位于 <name> 之前，脚本已按正确顺序封装
    MCP_TOKEN_FILE=./data/mcp-auth.token bash config/mcp-register.example.sh
    ```
+
+3. **（可选）启用原生「双子星（Gemini娘）」Agent 与纯文本气泡净化**：
+   ```bash
+   # 将模板安装到运行用户（如 qqbot）的 Antigravity 全局 agents 目录并收紧权限
+   mkdir -p ~/.gemini/config/agents && chmod 700 ~/.gemini/config/agents
+   cp config/agents/gemini-nyan.md ~/.gemini/config/agents/gemini-nyan.md
+   chmod 600 ~/.gemini/config/agents/gemini-nyan.md
+   agy agents   # 确认出现 gemini-nyan
+   ```
+   随后在 `.env` 中配置 `AGY_AGENT=gemini-nyan`（建议同时开启 `QQ_SANITIZE_TEXT=1`）。
+   - **搭配提示**：`data/system-prompt.txt` 仍负责承载底层协议与后台 `mw` 记忆保存规范；若从 `config/system-prompt.example.txt` 复制，请删改第 4 行“不是拟人化的群友”一句以免与互动人格冲突；若使用带 `ProtectHome=read-only` 的 systemd 单元，请在启动服务前预先放好 `~/.gemini/config/agents/gemini-nyan.md`；请同时确认目标 `agy` CLI 版本的自定义 Agent 配额策略。
+   - 若不希望配置 CLI `agents/` 目录，也可直接 `cp config/system-prompt.gemini-nyan.example.txt data/system-prompt.txt` 并保持 `AGY_AGENT=` 留空。
 
 ### 4. 测试、探针与启动
 
@@ -157,13 +170,14 @@ npm start
 
 | 指令 | 权限 | 说明 |
 | :--- | :--- | :--- |
-| `/status` | 全员 / 管理员详版 | 普通用户仅看简要在线状态；`OWNER_OPENIDS` 查看模型、队列积压、token 与当前会话 ID |
+| `/status` | 全员 / 管理员详版 | 普通用户仅看简要在线状态；`OWNER_OPENIDS` 查看模型、当前生效 `Agent`、队列积压、token 与会话 ID |
 | `/whoami` | 全员 | 查看当前显示身份编号 `p_XX` 与关联渠道数 |
 | `/myid` | 全员 | 群内仅返回发送者 `member_openid` 与当前群 `group_openid`（群内可见，不输出 `union_openid`）；私聊返回 `user_openid`/`union_openid`（仅私聊可见），便于首次配置 |
 | `/nick <称呼>` | 全员 | 设置清洗后的自定义称呼（最长 24 字符，过滤换行与控制字符） |
 | `/link`（仅私聊） | 非管理员 | 在私聊生成 8 位 40-bit 一次性跨群绑定码（90 秒有效、用完即废、不发往群聊） |
 | `/link <8位码>`（仅群聊） | 非管理员 | 在目标群内**务必先 `@机器人` 再发送**以消费绑定码（未 `@` 发出或被限流将自动作废并私聊告警；成功后私聊确认；每小时限 5 次失败；管理员禁止合并） |
 | `/reset` / `/new` | `OWNER_OPENIDS` | 重置当前频道会话（`channel` 模式下 `/reset all` 重置全部频道；保留 `memory.md`） |
+| `/wakeup <p_XX\|user_openid> <消息>` | `OWNER_OPENIDS` | 向指定私聊用户发送 30 天内 C2C 召回消息（`is_wakeup=true`，受 `MAX_WAKEUP_PER_DAY` 每日上限与黑名单保护） |
 | `/sts <卡牌名> [--version v0.xxx.x]` | 全员（需 `STS_MEME_ENABLED=1`） | 0-Token 查询《杀戮尖塔》初代/二代卡牌详情与卡图（支持中文/英文/别名、世代 `1`/`2` 与历史版本快照） |
 | `/sts versions` / `/sts rank` / `/sts stats` | 全员（需 `STS_MEME_ENABLED=1`） | 查看已收录版本列表、本群卡牌梗 Top 10、塔批排行与当前群配置 |
 | `/sts on\|off\|cd\|prob\|mode\|ban\|allow` | `OWNER_OPENIDS`（需 `STS_MEME_ENABLED=1`） | 开关本群「（卡牌名）了」0-Token 自动触发、调冷却/概率/模式与动态增删黑白名单 |

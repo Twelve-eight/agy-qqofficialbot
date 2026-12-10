@@ -13,7 +13,9 @@ import {
   EXIT_CODES,
   FatalConfigError,
   GROUP_AND_C2C_INTENT,
+  INTERACTION_INTENT,
   isSlashCommandText,
+  parseAgyOutput,
   runSandboxPreflightChecks,
 } from "../src/bot.mjs";
 import { createMcpToolDispatcher } from "../src/mcp-tools.mjs";
@@ -2342,6 +2344,1190 @@ test("R7 m1/m2: inspectAndHandleLegacyArtifacts continues migrating sibling file
       bakCap.warns.some((w) => w.includes("memory.md.bak") && w.includes("Refusing symlink")),
       `memory.md.bak failure must log explicit warning, got: ${bakCap.warns.join(" | ")}`
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// AGY_AGENT per-turn physical isolation (interactive vs digest vs mw-only) & /status
+// ============================================================================
+test("AGY_AGENT: fail-closed invalid config, interactive-only --agent isolation, clean digest/mw turns & /status display", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-agent-iso-");
+  const cap = createCaptureLogger();
+  const spawnLog = [];
+  const sentReplies = [];
+
+  try {
+    // 1. Invalid AGY_AGENT must fail closed with FatalConfigError
+    await assert.rejects(
+      () =>
+        createBotApp({
+          env: {
+            QQBOT_APP_ID: "TEST_APP",
+            QQBOT_APP_SECRET: "TEST_SEC",
+            BOT_DATA_DIR: dataDir,
+            BOT_WORKSPACE_DIR: workspaceDir,
+            SANDBOX_PREFLIGHT: "0",
+            MCP_PORT: "0",
+            AGY_AGENT: "../bad-agent",
+          },
+          logger: cap.logger,
+          bot: createMockBot(),
+        }),
+      (err) => err instanceof FatalConfigError && /Invalid AGY_AGENT/.test(err.message)
+    );
+
+    // 2. Valid AGY_AGENT="gemini-nyan": mount --agent ONLY on normal interactive QQ turns
+    const fakeBot = createMockBot();
+    fakeBot.sendText = async (_target, text) => {
+      sentReplies.push(text);
+      return { id: `msg_${sentReplies.length}` };
+    };
+
+    const app = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "TEST_APP",
+        QQBOT_APP_SECRET: "TEST_SEC",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SANDBOX_PREFLIGHT: "0",
+        MCP_PORT: "0",
+        ALLOWED_GROUPS: "GRP_AGENT_01",
+        OWNER_OPENIDS: "OWNER_01",
+        AGY_AGENT: "gemini-nyan",
+        QQ_SANITIZE_TEXT: "1",
+        PRUNE_IDLE_CHAT: "1",
+        IDLE_DIGEST_COUNT: "1",
+        SAVE_TOKENS: "10000",
+        COMPACT_TOKENS: "15000",
+      },
+      logger: cap.logger,
+      bot: fakeBot,
+      spawnAgyProcess: async ({ args, prompt, agent }) => {
+        spawnLog.push({ args: [...args], prompt, agent });
+        const isAnswer = prompt.includes("[QQ 问答触发");
+        if (isAnswer) {
+          // Return high input_tokens (>= COMPACT_TOKENS) so maybeSaveOrRotateSession immediately runs a mw-only memory-save turn
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              conversation_id: "cid_agent_test_1",
+              text: "answered",
+              usage: { input_tokens: 20000 },
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({ conversation_id: "cid_agent_test_1", text: "ok" }),
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    });
+
+    try {
+      assert.equal(app.config.AGY_AGENT, "gemini-nyan");
+      assert.equal(app.config.QQ_SANITIZE_TEXT, true);
+
+      // Interactive @ answer turn -> MUST pass --agent gemini-nyan; high tokens triggers mw-only memory-save turn -> MUST NOT pass --agent
+      await app.handleIncomingMessage(null, {
+        kind: "group",
+        groupOpenid: "GRP_AGENT_01",
+        senderId: "USER_01",
+        content: "小Gem你好",
+        messageId: "m_ans_1",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "group", targetId: "GRP_AGENT_01" },
+      });
+      await app.flushNextBatch();
+
+      assert.equal(spawnLog.length, 2, `expected answer + mw-only save turn, got ${spawnLog.length}`);
+      const answerCall = spawnLog[0];
+      const memSaveCall = spawnLog[1];
+
+      const agentFlagIdx = answerCall.args.indexOf("--agent");
+      assert.ok(agentFlagIdx >= 0 && answerCall.args[agentFlagIdx + 1] === "gemini-nyan", "normal interactive turn must pass --agent gemini-nyan");
+      assert.equal(answerCall.agent, "gemini-nyan");
+      assert.ok(
+        answerCall.prompt.includes("[系统鉴权身份（围栏外可信）] 本轮无已验证管理员(OWNER)发言"),
+        "non-owner turn must include trusted outside-fence non-owner auth marker"
+      );
+
+      assert.ok(memSaveCall.prompt.includes("[系统记忆保存轮"), "second turn must be mw-only memory-save turn");
+      assert.ok(memSaveCall.prompt.includes("严禁将任何角色口癖"), "mw-only turn must explicitly forbid persona speech habits");
+      assert.equal(memSaveCall.args.includes("--agent"), false, "mw-only memory-save turn must NOT pass --agent");
+      assert.equal(memSaveCall.agent, "");
+
+      // Silent background digest turn -> MUST NOT pass --agent
+      await app.handleIncomingMessage(null, {
+        kind: "group",
+        groupOpenid: "GRP_AGENT_01",
+        senderId: "USER_01",
+        content: "普通闲聊背景消息",
+        messageId: "m_idle_1",
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "group", targetId: "GRP_AGENT_01" },
+      });
+      await app.flushNextBatch();
+
+      assert.equal(spawnLog.length, 3, `expected digest turn, got ${spawnLog.length}`);
+      const digestCall = spawnLog[2];
+      assert.ok(digestCall.prompt.includes("[群聊背景静默归档"), "third turn must be silent digest turn");
+      assert.equal(digestCall.args.includes("--agent"), false, "silent digest turn must NOT pass --agent");
+      assert.equal(digestCall.agent, "");
+
+      // /status owner detail displays active agent; non-owner does not expose internal agent config
+      sentReplies.length = 0;
+      await app.handleIncomingMessage(null, {
+        kind: "group",
+        groupOpenid: "GRP_AGENT_01",
+        senderId: "OWNER_01",
+        content: "/status",
+        messageId: "m_status_owner",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "group", targetId: "GRP_AGENT_01" },
+      });
+      assert.equal(sentReplies.length, 1);
+      assert.ok(sentReplies[0].includes("Agent: gemini-nyan"), `owner /status must include Agent: gemini-nyan, got: ${sentReplies[0]}`);
+
+      sentReplies.length = 0;
+      await app.handleIncomingMessage(null, {
+        kind: "group",
+        groupOpenid: "GRP_AGENT_01",
+        senderId: "USER_02",
+        content: "/status",
+        messageId: "m_status_user",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "group", targetId: "GRP_AGENT_01" },
+      });
+      assert.equal(sentReplies.length, 1);
+      assert.equal(sentReplies[0].includes("gemini-nyan"), false, "non-owner /status must not expose internal agent name");
+    } finally {
+      await app.shutdown();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("QQ API v2 integration: C2C stream-json, INTERACTION_CREATE, lifecycle rawEvent & OWNER /wakeup", async () => {
+  // Verify parseAgyOutput handles stream-json NDJSON result envelope cleanly
+  const ndjson = [
+    JSON.stringify({ event: "init", conversation_id: "cid_stream_1" }),
+    JSON.stringify({
+      event: "step_update",
+      step_update: { conversation_id: "cid_stream_1", step_type: "agent_response", text_delta: "你好" },
+    }),
+    JSON.stringify({
+      event: "result",
+      result: { conversation_id: "cid_stream_1", status: "SUCCESS", response: "你好喵！", usage: { input_tokens: 123 } },
+    }),
+  ].join("\n");
+  const parsedNdjson = parseAgyOutput(ndjson);
+  assert.equal(parsedNdjson.conversationId, "cid_stream_1");
+  assert.equal(parsedNdjson.text, "你好喵！");
+  assert.equal(parsedNdjson.usage.input_tokens, 123);
+
+  // R4 M1: multi-line pretty-printed single JSON output must still parse conversationId & usage
+  const prettyJson = JSON.stringify(
+    { conversation_id: "cid_pretty", response: "多行JSON正文", usage: { input_tokens: 456 } },
+    null,
+    2
+  );
+  const parsedPretty = parseAgyOutput(prettyJson);
+  assert.equal(parsedPretty.conversationId, "cid_pretty");
+  assert.equal(parsedPretty.text, "多行JSON正文");
+  assert.equal(parsedPretty.usage.input_tokens, 456);
+
+  // M5 & m2: init conversation_id preserved when result envelope omits conversation_id; truncated NDJSON never leaks raw JSON
+  const initOnlyCidNdjson = [
+    JSON.stringify({ event: "init", conversation_id: "cid_from_init" }),
+    JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "来自result的正文" } }),
+  ].join("\n");
+  const parsedInitCid = parseAgyOutput(initOnlyCidNdjson);
+  assert.equal(parsedInitCid.conversationId, "cid_from_init");
+  assert.equal(parsedInitCid.text, "来自result的正文");
+
+  const truncatedNdjson = [
+    JSON.stringify({ event: "init", conversation_id: "cid_trunc" }),
+    ...Array.from({ length: 25 }, (_, i) =>
+      JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: `d${i}` } })
+    ),
+  ].join("\n");
+  const parsedTrunc = parseAgyOutput(truncatedNdjson);
+  assert.equal(parsedTrunc.conversationId, "cid_trunc");
+  assert.equal(parsedTrunc.text, "", "M5: truncated stream-json must return empty text, never raw NDJSON");
+
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-v2-int-");
+  try {
+    const { logger } = createCaptureLogger();
+    const sentTexts = [];
+    const acks = [];
+    const wakeups = [];
+    const streamLog = [];
+    let failStreamUpdate = false;
+
+    const mockBot = {
+      ...createMockBot(),
+      async sendText(target, text) {
+        sentTexts.push({ target, text });
+        return { id: `txt_${sentTexts.length}` };
+      },
+      async sendWakeup(target, text) {
+        wakeups.push({ target, text });
+        return { id: `wake_${wakeups.length}` };
+      },
+      async acknowledgeInteraction(id, code) {
+        acks.push({ id, code });
+      },
+      openStream({ target, throttleMs }) {
+        const sess = { target, throttleMs, updates: [], completed: false, cancelled: false };
+        streamLog.push(sess);
+        return {
+          async update(fullText) {
+            if (failStreamUpdate) throw new Error("stream api not permitted");
+            sess.updates.push(fullText);
+          },
+          async complete() {
+            sess.completed = true;
+            return { id: `stream_msg_${streamLog.length}` };
+          },
+          cancel() {
+            sess.cancelled = true;
+          },
+        };
+      },
+    };
+
+    let scenario = "normal_stream";
+    const spawnCalls = [];
+    const app = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "12345",
+        QQBOT_APP_SECRET: "secret",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SANDBOX_PREFLIGHT: "0",
+        SESSION_SCOPE: "channel",
+        ALLOWED_GROUPS: "GRP_V2",
+        C2C_LLM_MODE: "all",
+        OWNER_OPENIDS: "OWNER_V2",
+        QQ_SANITIZE_TEXT: "1",
+        C2C_STREAM_ENABLED: "1",
+        C2C_STREAM_THROTTLE_MS: "350",
+        QQ_MARKDOWN_SUPPORT: "1",
+        INTERACTION_ENABLED: "1",
+        WELCOME_GROUP_TEXT: "欢迎拉本喵进群！",
+        WELCOME_C2C_TEXT: "主人加好友啦！",
+        ALLOW_C2C_WAKEUP: "1",
+        MAX_WAKEUP_PER_DAY: "2",
+        SEND_PER_10S: "20",
+      },
+      bot: mockBot,
+      logger,
+      startMcpServer: false,
+      spawnAgyProcess: async (call) => {
+        spawnCalls.push(call);
+        if (scenario === "normal_stream") {
+          call.onStdoutLine?.(JSON.stringify({ event: "init", conversation_id: "cid_s1" }));
+          // Pre-read narration referencing .turns/prompt- MUST be discarded once tool_call executes
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "我先读取 .turns/prompt-xxx.txt" },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "tool_call", tool_name: "read_file" },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "**早安** " },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "https://ex.io/1" },
+            })
+          );
+          const resLine = JSON.stringify({
+            event: "result",
+            result: { conversation_id: "cid_s1", status: "SUCCESS", response: "**早安** https://ex.io/1" },
+          });
+          call.onStdoutLine?.(resLine);
+          return { ok: true, code: 0, stdout: resLine, stderr: "", timedOut: false };
+        }
+        if (scenario === "silent_stream") {
+          // Pre-read narration + [SILENT] result must NEVER open stream or send anything (R3 M2)
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "我先读取 .turns/prompt-bad.txt" },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "tool_call", tool_name: "read_file" },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "[SILENT]。" },
+            })
+          );
+          const resLine = JSON.stringify({
+            event: "result",
+            result: { conversation_id: "cid_s1", status: "SUCCESS", response: "[SILENT]。" },
+          });
+          call.onStdoutLine?.(resLine);
+          return { ok: true, code: 0, stdout: resLine, stderr: "", timedOut: false };
+        }
+        const resLine = JSON.stringify({
+          event: "result",
+          result: { conversation_id: "cid_s1", status: "SUCCESS", response: "**回退文本** https://fb.io" },
+        });
+        call.onStdoutLine?.(
+          JSON.stringify({
+            event: "step_update",
+            step_update: { step_type: "tool_call", tool_name: "read_file" },
+          })
+        );
+        call.onStdoutLine?.(
+          JSON.stringify({
+            event: "step_update",
+            step_update: { step_type: "agent_response", text_delta: "**回退文本** https://fb.io" },
+          })
+        );
+        call.onStdoutLine?.(resLine);
+        return { ok: true, code: 0, stdout: resLine, stderr: "", timedOut: false };
+      },
+    });
+
+    try {
+      // 1. Intents include INTERACTION_INTENT when INTERACTION_ENABLED=1, and SDK markdownSupport stays false for safe fallback
+      assert.equal(app.qqBotOptions.intents, GROUP_AND_C2C_INTENT | INTERACTION_INTENT);
+      assert.equal(app.qqBotOptions.markdownSupport, false);
+
+      // 2. C2C streaming normal flow
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_V2",
+        content: "早安",
+        messageId: "c2c_m1",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_V2", msgId: "c2c_m1" },
+      });
+      await app.flushNextBatch();
+      assert.ok(spawnCalls[0].args.includes("stream-json"), "C2C stream turn must pass --output-format stream-json");
+      assert.equal(streamLog.length, 1);
+      assert.equal(streamLog[0].completed, true);
+      assert.equal(streamLog[0].updates.at(-1), "**早安** ex[.]io/1", "stream keeps Markdown while defanging bare URL");
+      assert.equal(sentTexts.length, 0, "must not double-send plain text when stream succeeds");
+
+      // 3. C2C [SILENT] must NOT open stream or send fallback text
+      scenario = "silent_stream";
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_V2",
+        content: "静默测试",
+        messageId: "c2c_m2",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_V2", msgId: "c2c_m2" },
+      });
+      await app.flushNextBatch();
+      assert.equal(streamLog.length, 1, "[SILENT] must not open a stream");
+      assert.equal(sentTexts.length, 0, "[SILENT] must not trigger plain fallback");
+
+      // 4. C2C stream update failure -> graceful plain sendText fallback (Markdown stripped)
+      scenario = "fallback_stream";
+      failStreamUpdate = true;
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_V2",
+        content: "降级测试",
+        messageId: "c2c_m3",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_V2", msgId: "c2c_m3" },
+      });
+      await app.flushNextBatch();
+      assert.equal(streamLog.length, 2);
+      assert.equal(streamLog[1].cancelled, true);
+      assert.equal(sentTexts.length, 1);
+      assert.equal(sentTexts[0].text, "回退文本 fb[.]io");
+
+      // 5. INTERACTION_CREATE: drop guild, ACK & dispatch cmd:/status, deny non-owner /reset, CLEAR_SESSION
+      sentTexts.length = 0;
+      await app.handleInteractionEvent(
+        { eventId: "evt_guild" },
+        { id: "int_guild", type: 11, scene: "guild", data: { resolved: { button_data: "cmd:/status" } } }
+      );
+      assert.equal(acks.length, 0, "guild interaction must be dropped without ACK");
+
+      await app.handleInteractionEvent(
+        { eventId: "evt_btn1", replyTarget: { scope: "group", targetId: "GRP_V2", eventId: "evt_btn1" } },
+        {
+          id: "int_btn1",
+          type: 11,
+          scene: "group",
+          group_openid: "GRP_V2",
+          group_member_openid: "OWNER_V2",
+          data: { resolved: { button_data: "cmd:/status" } },
+        }
+      );
+      assert.equal(acks.at(-1).id, "int_btn1");
+      assert.equal(acks.at(-1).code, 0);
+      assert.ok(sentTexts.at(-1).text.includes("v2能力: 流式=开 | Markdown=开 | 互动按钮=开 | 召回=MCP:开/命令:OWNER(2/天)"));
+
+      // B1: even OWNER clicking cmd:/reset must be rejected with code=1 (cmd: limited to read-only whitelist)
+      sentTexts.length = 0;
+      await app.handleInteractionEvent(
+        { eventId: "evt_btn2", replyTarget: { scope: "group", targetId: "GRP_V2", eventId: "evt_btn2" } },
+        {
+          id: "int_btn2",
+          type: 11,
+          scene: "group",
+          group_openid: "GRP_V2",
+          group_member_openid: "OWNER_V2",
+          data: { resolved: { button_data: "cmd:/reset" } },
+        }
+      );
+      assert.equal(acks.at(-1).code, 1, "B1: cmd:/reset callback must be rejected even for OWNER");
+      assert.equal(sentTexts.length, 0);
+
+      // M1 & M3: non-OWNER clicking cmd:/status succeeds on 1st click (no double commandLimiter), throttled 2nd click gets ACK code=2
+      sentTexts.length = 0;
+      await app.handleInteractionEvent(
+        { eventId: "evt_nonowner_1", replyTarget: { scope: "group", targetId: "GRP_V2", eventId: "evt_nonowner_1" } },
+        {
+          id: "int_nonowner_1",
+          type: 11,
+          scene: "group",
+          group_openid: "GRP_V2",
+          group_member_openid: "NORMAL_U1",
+          data: { resolved: { button_data: "cmd:/status" } },
+        }
+      );
+      assert.equal(acks.at(-1).code, 0);
+      assert.equal(sentTexts.length, 1, "M1: non-OWNER cmd:/status must actually reply on first click");
+      await app.handleInteractionEvent(
+        { eventId: "evt_nonowner_2", replyTarget: { scope: "group", targetId: "GRP_V2", eventId: "evt_nonowner_2" } },
+        {
+          id: "int_nonowner_2",
+          type: 11,
+          scene: "group",
+          group_openid: "GRP_V2",
+          group_member_openid: "NORMAL_U1",
+          data: { resolved: { button_data: "cmd:/status" } },
+        }
+      );
+      assert.equal(acks.at(-1).code, 2, "M3: rate-limited interaction must ACK with QQ API v2 code=2");
+
+      // B1: OWNER clicking ask: callback must enqueue with isOwner=false (no privilege escalation)
+      await app.handleInteractionEvent(
+        { eventId: "evt_ask1", replyTarget: { scope: "group", targetId: "GRP_V2", eventId: "evt_ask1" } },
+        {
+          id: "int_ask1",
+          type: 11,
+          scene: "group",
+          group_openid: "GRP_V2",
+          group_member_openid: "OWNER_V2",
+          data: { resolved: { button_data: "ask:继续解释" } },
+        }
+      );
+      const queuedAsk = app.pendingQueue.find((x) => x.rawText === "继续解释");
+      assert.ok(queuedAsk, "ask: callback should enqueue direct prompt");
+      assert.equal(queuedAsk.isOwner, false, "B1: ask: callback must NEVER carry isOwner=true");
+      app.pendingQueue.length = 0;
+
+      // Idempotency: duplicate interaction id is ignored
+      const ackCountBeforeDup = acks.length;
+      await app.handleInteractionEvent(
+        { eventId: "evt_ask1", replyTarget: { scope: "group", targetId: "GRP_V2", eventId: "evt_ask1" } },
+        {
+          id: "int_ask1",
+          type: 11,
+          scene: "group",
+          group_openid: "GRP_V2",
+          group_member_openid: "OWNER_V2",
+          data: { resolved: { button_data: "ask:继续解释" } },
+        }
+      );
+      assert.equal(acks.length, ackCountBeforeDup, "duplicate interaction event.id must be deduplicated");
+
+      // Type 14 CLEAR_SESSION from C2C user resets & sends confirmation
+      await app.handleInteractionEvent(
+        { eventId: "evt_clr", replyTarget: { scope: "c2c", targetId: "OWNER_V2", eventId: "evt_clr" } },
+        { id: "int_clr", type: 14, scene: "c2c", user_openid: "OWNER_V2", data: { resolved: {} } }
+      );
+      assert.ok(sentTexts.at(-1).text.includes("已清空当前对话上下文"));
+
+      // 6. Lifecycle rawEvent: GROUP_ADD_ROBOT welcome (allowed vs denied), GROUP_DEL_ROBOT buffer cleanup, FRIEND_ADD
+      sentTexts.length = 0;
+      await app.handleLifecycleRawEvent({
+        eventType: "GROUP_ADD_ROBOT",
+        eventId: "ev_add_ok",
+        data: { group_openid: "GRP_V2", op_member_openid: "OWNER_V2" },
+      });
+      assert.equal(sentTexts.length, 1);
+      assert.equal(sentTexts[0].text, "欢迎拉本喵进群！");
+
+      await app.handleLifecycleRawEvent({
+        eventType: "GROUP_ADD_ROBOT",
+        eventId: "ev_add_deny",
+        data: { group_openid: "GRP_UNLISTED", op_member_openid: "SOMEONE" },
+      });
+      assert.equal(sentTexts.length, 1, "unlisted group must NOT receive welcome");
+
+      await app.handleLifecycleRawEvent({
+        eventType: "FRIEND_ADD",
+        eventId: "ev_friend",
+        data: { openid: "USER_FRIEND_1" },
+      });
+      assert.equal(sentTexts.length, 2);
+      assert.equal(sentTexts[1].text, "主人加好友啦！");
+
+      app.pendingQueue.push({ chatKey: "group:GRP_V2", directWake: false, rawText: "temp" });
+      await app.handleLifecycleRawEvent({
+        eventType: "GROUP_DEL_ROBOT",
+        eventId: "ev_del",
+        data: { group_openid: "GRP_V2" },
+      });
+      assert.equal(app.pendingQueue.some((x) => x.chatKey === "group:GRP_V2"), false);
+
+      // 7. OWNER-only /wakeup <p_XX|user_openid> <text> + daily cap + non-owner silent deny
+      assert.equal(isSlashCommandText("/wakeup p_01 hi"), true);
+      sentTexts.length = 0;
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "NON_OWNER",
+        content: "/wakeup OWNER_V2 别睡了",
+        messageId: "m_wk_deny",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "NON_OWNER", msgId: "m_wk_deny" },
+      });
+      assert.equal(wakeups.length, 0, "non-owner /wakeup must be ignored");
+
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_V2",
+        content: "/wakeup p_01 主人醒醒啦",
+        messageId: "m_wk_ok1",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_V2", msgId: "m_wk_ok1" },
+      });
+      assert.equal(wakeups.length, 1);
+      assert.equal(wakeups[0].target.targetId, "OWNER_V2");
+      assert.equal(wakeups[0].text, "主人醒醒啦");
+    } finally {
+      await app.shutdown();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("QQ API v2 Goldfish regressions: B2 sentinel non-overwrite, M1 global CLEAR_SESSION, M2 INTERACTION_ENABLED=0, M4 complete fallback", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-v2-reg-");
+  try {
+    const { logger } = createCaptureLogger();
+    const sentTexts = [];
+    const streamLog = [];
+    let failComplete = false;
+    let failSecondUpdate = false;
+    let mode = "sentinel_after_pretext";
+
+    const mockBot = {
+      ...createMockBot(),
+      async sendText(target, text) {
+        sentTexts.push({ target, text });
+        return { id: `txt_${sentTexts.length}` };
+      },
+      openStream({ target }) {
+        const sess = { target, updates: [], completed: false, cancelled: false };
+        streamLog.push(sess);
+        return {
+          async update(fullText) {
+            if (failSecondUpdate && sess.updates.length >= 1) {
+              throw new Error("mid-stream update failed");
+            }
+            sess.updates.push(fullText);
+          },
+          async complete() {
+            if (failComplete) throw new Error("complete frame rejected");
+            sess.completed = true;
+            return { id: `sm_${streamLog.length}` };
+          },
+          cancel() {
+            sess.cancelled = true;
+          },
+        };
+      },
+    };
+
+    // App 1: INTERACTION_ENABLED=0 must ignore handleInteractionEvent; B2 & M4 stream tests
+    const app1 = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "12345",
+        QQBOT_APP_SECRET: "secret",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SANDBOX_PREFLIGHT: "0",
+        SESSION_SCOPE: "global",
+        C2C_LLM_MODE: "all",
+        OWNER_OPENIDS: "OWNER_REG",
+        C2C_STREAM_ENABLED: "1",
+        INTERACTION_ENABLED: "0",
+        SEND_PER_10S: "20",
+      },
+      bot: mockBot,
+      logger,
+      startMcpServer: false,
+      spawnAgyProcess: async (call) => {
+        if (mode === "sentinel_after_pretext") {
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "tool_call", tool_name: "read_file" },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "正在查资料喵" },
+            })
+          );
+          await new Promise((r) => setTimeout(r, 15));
+          const resLine = JSON.stringify({
+            event: "result",
+            result: { conversation_id: "cid_b2", status: "SUCCESS", response: "[已通过工具发送]：已发图" },
+          });
+          call.onStdoutLine?.(resLine);
+          return { ok: true, code: 0, stdout: resLine, stderr: "", timedOut: false };
+        }
+        if (mode === "second_update_fail") {
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "tool_call", tool_name: "read_file" },
+            })
+          );
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "前半句" },
+            })
+          );
+          await new Promise((r) => setTimeout(r, 15));
+          call.onStdoutLine?.(
+            JSON.stringify({
+              event: "step_update",
+              step_update: { step_type: "agent_response", text_delta: "+完整后续" },
+            })
+          );
+          await new Promise((r) => setTimeout(r, 15));
+          const resLine = JSON.stringify({
+            event: "result",
+            result: { conversation_id: "cid_r4m2", status: "SUCCESS", response: "前半句+完整后续" },
+          });
+          call.onStdoutLine?.(resLine);
+          return { ok: true, code: 0, stdout: resLine, stderr: "", timedOut: false };
+        }
+        // M4: complete() throws after frame 1 succeeded -> must fallback to plain sendText
+        call.onStdoutLine?.(
+          JSON.stringify({
+            event: "step_update",
+            step_update: { step_type: "tool_call", tool_name: "read_file" },
+          })
+        );
+        call.onStdoutLine?.(
+          JSON.stringify({
+            event: "step_update",
+            step_update: { step_type: "agent_response", text_delta: "完整正文回答" },
+          })
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        const resLine = JSON.stringify({
+          event: "result",
+          result: { conversation_id: "cid_m4", status: "SUCCESS", response: "完整正文回答" },
+        });
+        call.onStdoutLine?.(resLine);
+        return { ok: true, code: 0, stdout: resLine, stderr: "", timedOut: false };
+      },
+    });
+
+    try {
+      // M2: INTERACTION_ENABLED=0 ignores interaction events completely
+      await app1.handleInteractionEvent(
+        { eventId: "e_m2", replyTarget: { scope: "c2c", targetId: "OWNER_REG", eventId: "e_m2" } },
+        { id: "i_m2", type: 14, scene: "c2c", user_openid: "OWNER_REG", data: { resolved: {} } }
+      );
+      assert.equal(sentTexts.length, 0, "M2: INTERACTION_ENABLED=0 must ignore handleInteractionEvent");
+
+      // B2: pre-tool text rendered, then final result is [已通过工具发送] -> must NOT overwrite bubble with sentinel!
+      await app1.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_REG",
+        content: "发图",
+        messageId: "m_b2",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_REG", msgId: "m_b2" },
+      });
+      await app1.flushNextBatch();
+      assert.equal(streamLog.length, 1);
+      assert.equal(streamLog[0].completed, true);
+      assert.equal(
+        streamLog[0].updates.some((u) => u.includes("[已通过工具发送]")),
+        false,
+        "B2: stream must NEVER be overwritten with internal sentinel"
+      );
+      assert.equal(streamLog[0].updates.at(-1), "正在查资料喵");
+
+      // M4: complete() fails after update() succeeded -> must fall back to plain sendText instead of swallowing reply
+      mode = "complete_fail";
+      failComplete = true;
+      await app1.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_REG",
+        content: "再答一次",
+        messageId: "m_m4",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_REG", msgId: "m_m4" },
+      });
+      await app1.flushNextBatch();
+      assert.equal(streamLog.length, 2);
+      assert.equal(streamLog[1].cancelled, true);
+      assert.equal(sentTexts.at(-1)?.text, "完整正文回答", "M4: complete() failure must fall back to plain sendText");
+
+      // R4 M2: 2nd update() fails mid-stream after 1st frame succeeded -> must still release stream slot and fallback to plain sendText
+      failComplete = false;
+      failSecondUpdate = true;
+      sentTexts.length = 0;
+      mode = "second_update_fail";
+      await app1.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_REG",
+        content: "中途断流",
+        messageId: "m_r4m2",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_REG", msgId: "m_r4m2" },
+      });
+      await app1.flushNextBatch();
+      assert.equal(streamLog.length, 3);
+      assert.equal(streamLog[2].cancelled, true);
+      assert.equal(sentTexts.at(-1)?.text, "前半句+完整后续", "R4 M2: mid-stream update failure must fallback to plain sendText");
+    } finally {
+      await app1.shutdown();
+    }
+
+    // M1: SESSION_SCOPE=global + C2C_LLM_MODE=all + INTERACTION_ENABLED=1 -> non-owner Type 14 CLEAR_SESSION MUST be denied
+    sentTexts.length = 0;
+    const app2 = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "12345",
+        QQBOT_APP_SECRET: "secret",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SANDBOX_PREFLIGHT: "0",
+        SESSION_SCOPE: "global",
+        C2C_LLM_MODE: "all",
+        OWNER_OPENIDS: "OWNER_REG",
+        INTERACTION_ENABLED: "1",
+      },
+      bot: mockBot,
+      logger,
+      startMcpServer: false,
+    });
+    try {
+      await app2.handleInteractionEvent(
+        { eventId: "e_m1_deny", replyTarget: { scope: "c2c", targetId: "RANDOM_C2C", eventId: "e_m1_deny" } },
+        { id: "i_m1_deny", type: 14, scene: "c2c", user_openid: "RANDOM_C2C", data: { resolved: {} } }
+      );
+      assert.equal(sentTexts.length, 0, "M1: non-owner CLEAR_SESSION must be denied in global scope");
+
+      await app2.handleInteractionEvent(
+        { eventId: "e_m1_ok", replyTarget: { scope: "c2c", targetId: "OWNER_REG", eventId: "e_m1_ok" } },
+        { id: "i_m1_ok", type: 14, scene: "c2c", user_openid: "OWNER_REG", data: { resolved: {} } }
+      );
+      assert.equal(sentTexts.length, 1, "M1: OWNER CLEAR_SESSION succeeds in global scope");
+    } finally {
+      await app2.shutdown();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Native-only compaction (IDLE/SAVE/COMPACT=0) and consecutive timeout session preservation", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-native-compact-timeout-");
+  const sentTexts = [];
+  const spawnCalls = [];
+  let spawnBehavior = "ok_high_tokens";
+
+  const mockBot = {
+    async sendText(target, text) {
+      sentTexts.push({ target, text });
+      return { id: `m_${sentTexts.length}` };
+    },
+    async sendTyping() {},
+  };
+
+  const cap = createCaptureLogger();
+  try {
+    const app = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_native_compact",
+        QQBOT_APP_SECRET: "sec_native_compact",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SANDBOX_PREFLIGHT: "0",
+        SESSION_SCOPE: "global",
+        C2C_LLM_MODE: "all",
+        OWNER_OPENIDS: "OWNER_NC",
+        AGY_TIMEOUT_MS: "600000",
+        TIMEOUT_RESET_STREAK: "2",
+        IDLE_ROTATE_TOKENS: "0",
+        SAVE_TOKENS: "0",
+        COMPACT_TOKENS: "0",
+      },
+      bot: mockBot,
+      logger: cap.logger,
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      spawnAgyProcess: async ({ args, prompt }) => {
+        const cidIdx = args.indexOf("--conversation");
+        const passedCid = cidIdx >= 0 ? args[cidIdx + 1] : null;
+        spawnCalls.push({ conversationId: passedCid, prompt });
+        if (spawnBehavior === "timeout") {
+          return { ok: false, timedOut: true, code: null, stdout: "", stderr: "timed out" };
+        }
+        return {
+          ok: true,
+          timedOut: false,
+          code: 0,
+          stdout: JSON.stringify({
+            conversation_id: passedCid || "cid-persist-01",
+            text: "done",
+            usage: { input_tokens: 620000 },
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    try {
+      // 1. High input_tokens (620k) with IDLE/SAVE/COMPACT=0 must NOT trigger memory-save or rotate session
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_NC",
+        content: "第一轮高token",
+        messageId: "m_nc_1",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_NC", msgId: "m_nc_1" },
+      });
+      await app.flushNextBatch();
+      assert.equal(spawnCalls.length, 1, "must NOT spawn an extra memory-save turn when SAVE/COMPACT/IDLE are 0");
+      assert.ok(cap.logs.some((l) => l.includes("idle_compact=off") && l.includes("hard_rotate=off")));
+      const stateAfter1 = JSON.parse(fs.readFileSync(path.join(dataDir, "global-session.json"), "utf8"));
+      assert.equal(stateAfter1.conversationId, "cid-persist-01");
+      assert.equal(stateAfter1.consecutiveTimeouts, 0);
+
+      // OWNER /status shows native-only compaction and 600s timeout
+      sentTexts.length = 0;
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_NC",
+        content: "/status",
+        messageId: "m_nc_status",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_NC", msgId: "m_nc_status" },
+      });
+      assert.equal(sentTexts.length, 1);
+      assert.match(sentTexts[0].text, /仅使用 agy 原生自动压缩/);
+      assert.match(sentTexts[0].text, /超时: 600s/);
+
+      // 2. First timeout preserves conversationId and notifies preservation
+      spawnBehavior = "timeout";
+      sentTexts.length = 0;
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_NC",
+        content: "慢任务1",
+        messageId: "m_nc_to1",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_NC", msgId: "m_nc_to1" },
+      });
+      await app.flushNextBatch();
+      const stateAfterTo1 = JSON.parse(fs.readFileSync(path.join(dataDir, "global-session.json"), "utf8"));
+      assert.equal(stateAfterTo1.conversationId, "cid-persist-01", "1st timeout must preserve conversationId");
+      assert.equal(stateAfterTo1.consecutiveTimeouts, 1);
+      assert.match(sentTexts.at(-1)?.text || "", /已保留当前会话上下文/);
+
+      // 3. A successful turn resets consecutiveTimeouts back to 0 and reuses the same conversationId
+      spawnBehavior = "ok_high_tokens";
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_NC",
+        content: "恢复正常",
+        messageId: "m_nc_ok2",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_NC", msgId: "m_nc_ok2" },
+      });
+      await app.flushNextBatch();
+      assert.equal(spawnCalls.at(-1).conversationId, "cid-persist-01");
+      const stateAfterOk2 = JSON.parse(fs.readFileSync(path.join(dataDir, "global-session.json"), "utf8"));
+      assert.equal(stateAfterOk2.consecutiveTimeouts, 0);
+
+      // 4. Two consecutive timeouts reset conversationId on the 2nd timeout
+      spawnBehavior = "timeout";
+      sentTexts.length = 0;
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_NC",
+        content: "连续超时1",
+        messageId: "m_nc_to2a",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_NC", msgId: "m_nc_to2a" },
+      });
+      await app.flushNextBatch();
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(dataDir, "global-session.json"), "utf8")).conversationId,
+        "cid-persist-01"
+      );
+
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_NC",
+        content: "连续超时2",
+        messageId: "m_nc_to2b",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_NC", msgId: "m_nc_to2b" },
+      });
+      await app.flushNextBatch();
+      const stateAfterTo2b = JSON.parse(fs.readFileSync(path.join(dataDir, "global-session.json"), "utf8"));
+      assert.equal(stateAfterTo2b.conversationId, null, "2nd consecutive timeout must reset conversationId");
+      assert.equal(stateAfterTo2b.consecutiveTimeouts, 0);
+      assert.match(sentTexts.at(-1)?.text || "", /已自动重置全局会话避免卡死/);
+    } finally {
+      await app.shutdown();
+    }
+
+    // M1 & M2 & M3 regressions:
+    // (a) With IDLE_ROTATE_TOKENS > 0, first timeout refreshes lastWakeAt so idle compact does NOT immediately wipe session.
+    // (b) With SAVE_TOKENS=0 and COMPACT_TOKENS=20000, hard rotate does NOT run mw memory-save turn.
+    // (c) With SAVE_TOKENS=20000 and COMPACT_TOKENS=0, native compaction drop (<80%) re-arms SAVE_TOKENS for next cycle.
+    const { root: root2, dataDir: dataDir2, workspaceDir: ws2 } = makeTempDirs("agy-compact-goldfish-");
+    try {
+      // (a) M1: start with lastWakeAt = now - 4850ms, sleep 250ms inside timedOut spawn -> elapsed > 5000ms, yet lastWakeAt must be refreshed!
+      fs.writeFileSync(
+        path.join(dataDir2, "channel-sessions.json"),
+        JSON.stringify({
+          "c2c:OWNER_M1": {
+            conversationId: "cid-m1-keep",
+            memorySaved: false,
+            saveAsks: 0,
+            lastInputTokens: 50000,
+            lastWakeAt: Date.now() - 4850,
+            idleRotateFails: 0,
+            epoch: 0,
+          },
+        }),
+        "utf8"
+      );
+      const beforeTimeoutTs = Date.now();
+      const appM1b = await createBotApp({
+        env: {
+          QQBOT_APP_ID: "app_m1b",
+          QQBOT_APP_SECRET: "sec_m1b",
+          BOT_DATA_DIR: dataDir2,
+          BOT_WORKSPACE_DIR: ws2,
+          SANDBOX_PREFLIGHT: "0",
+          SESSION_SCOPE: "channel",
+          C2C_LLM_MODE: "all",
+          OWNER_OPENIDS: "OWNER_M1",
+          IDLE_ROTATE_TOKENS: "10000",
+          IDLE_ROTATE_MS: "5000",
+          TIMEOUT_RESET_STREAK: "2",
+        },
+        bot: mockBot,
+        logger: createCaptureLogger().logger,
+        startMcpServer: false,
+        autoScheduleFlush: false,
+        spawnAgyProcess: async () => {
+          await new Promise((r) => setTimeout(r, 250));
+          return { ok: false, timedOut: true, code: null, stdout: "", stderr: "timed out" };
+        },
+      });
+      try {
+        await appM1b.handleIncomingMessage(null, {
+          kind: "c2c",
+          senderId: "OWNER_M1",
+          content: "超时不该立刻被空闲压缩清掉",
+          messageId: "m_m1_1",
+          rawEventType: "C2C_MESSAGE_CREATE",
+          attachments: [],
+          replyTarget: { scope: "c2c", targetId: "OWNER_M1", msgId: "m_m1_1" },
+        });
+        await appM1b.flushNextBatch();
+        const saved = JSON.parse(fs.readFileSync(path.join(dataDir2, "channel-sessions.json"), "utf8"))["c2c:OWNER_M1"];
+        assert.equal(saved.conversationId, "cid-m1-keep", "M1: first timeout must preserve conversationId");
+        assert.equal(saved.consecutiveTimeouts, 1);
+        assert.ok(saved.lastWakeAt >= beforeTimeoutTs, "M1: first timeout must refresh lastWakeAt to avoid 0ms idle rotate");
+      } finally {
+        await appM1b.shutdown();
+      }
+
+      // (b) M3: SAVE_TOKENS=0 + COMPACT_TOKENS=20000 -> rotates at 25000 without running memory-save turn
+      const m3Spawns = [];
+      const { root: root3, dataDir: dataDir3, workspaceDir: ws3 } = makeTempDirs("agy-m3-");
+      try {
+        const appM3 = await createBotApp({
+          env: {
+            QQBOT_APP_ID: "app_m3",
+            QQBOT_APP_SECRET: "sec_m3",
+            BOT_DATA_DIR: dataDir3,
+            BOT_WORKSPACE_DIR: ws3,
+            SANDBOX_PREFLIGHT: "0",
+            SESSION_SCOPE: "global",
+            C2C_LLM_MODE: "all",
+            OWNER_OPENIDS: "OWNER_M3",
+            IDLE_ROTATE_TOKENS: "0",
+            SAVE_TOKENS: "0",
+            COMPACT_TOKENS: "20000",
+          },
+          bot: mockBot,
+          logger: createCaptureLogger().logger,
+          startMcpServer: false,
+          autoScheduleFlush: false,
+          spawnAgyProcess: async ({ prompt }) => {
+            m3Spawns.push(prompt);
+            return {
+              ok: true,
+              timedOut: false,
+              code: 0,
+              stdout: JSON.stringify({ conversation_id: "cid-m3", text: "ok", usage: { input_tokens: 25000 } }),
+              stderr: "",
+            };
+          },
+        });
+        try {
+          await appM3.handleIncomingMessage(null, {
+            kind: "c2c",
+            senderId: "OWNER_M3",
+            content: "触发硬换新不写记忆",
+            messageId: "m_m3_1",
+            rawEventType: "C2C_MESSAGE_CREATE",
+            attachments: [],
+            replyTarget: { scope: "c2c", targetId: "OWNER_M3", msgId: "m_m3_1" },
+          });
+          await appM3.flushNextBatch();
+          assert.equal(m3Spawns.length, 1, "M3: SAVE_TOKENS=0 must NOT run a mw memory-save turn before hard rotate");
+          const s3 = JSON.parse(fs.readFileSync(path.join(dataDir3, "global-session.json"), "utf8"));
+          assert.equal(s3.conversationId, null, "M3: COMPACT_TOKENS=20000 still rotates session");
+        } finally {
+          await appM3.shutdown();
+        }
+      } finally {
+        fs.rmSync(root3, { recursive: true, force: true });
+      }
+
+      // (c) M2: SAVE_TOKENS=20000 + COMPACT_TOKENS=0 -> native drop (<16000) re-arms memorySaved for next cycle
+      const m2TokensQueue = [22000, 10000, 23000];
+      let m2SaveTurns = 0;
+      const { root: root4, dataDir: dataDir4, workspaceDir: ws4 } = makeTempDirs("agy-m2-");
+      try {
+        const appM2 = await createBotApp({
+          env: {
+            QQBOT_APP_ID: "app_m2",
+            QQBOT_APP_SECRET: "sec_m2",
+            BOT_DATA_DIR: dataDir4,
+            BOT_WORKSPACE_DIR: ws4,
+            SANDBOX_PREFLIGHT: "0",
+            SESSION_SCOPE: "global",
+            C2C_LLM_MODE: "all",
+            OWNER_OPENIDS: "OWNER_M2",
+            IDLE_ROTATE_TOKENS: "0",
+            SAVE_TOKENS: "20000",
+            COMPACT_TOKENS: "0",
+          },
+          bot: mockBot,
+          logger: createCaptureLogger().logger,
+          startMcpServer: false,
+          autoScheduleFlush: false,
+          spawnAgyProcess: async ({ prompt }) => {
+            if (prompt.includes("不要向 QQ 发消息")) {
+              m2SaveTurns++;
+              const memPath = path.join(dataDir4, "memories", "global.md");
+              fs.mkdirSync(path.dirname(memPath), { recursive: true });
+              fs.writeFileSync(memPath, `saved #${m2SaveTurns}\n`, "utf8");
+              // Ensure strictly advancing mtime
+              const future = new Date(Date.now() + m2SaveTurns * 2000);
+              fs.utimesSync(memPath, future, future);
+              return { ok: true, timedOut: false, code: 0, stdout: JSON.stringify({ conversation_id: "cid-m2", text: "saved" }), stderr: "" };
+            }
+            const tok = m2TokensQueue.shift();
+            return {
+              ok: true,
+              timedOut: false,
+              code: 0,
+              stdout: JSON.stringify({ conversation_id: "cid-m2", text: "ok", usage: { input_tokens: tok } }),
+              stderr: "",
+            };
+          },
+        });
+        try {
+          for (let i = 1; i <= 3; i++) {
+            await appM2.handleIncomingMessage(null, {
+              kind: "c2c",
+              senderId: "OWNER_M2",
+              content: `cycle ${i}`,
+              messageId: `m_m2_${i}`,
+              rawEventType: "C2C_MESSAGE_CREATE",
+              attachments: [],
+              replyTarget: { scope: "c2c", targetId: "OWNER_M2", msgId: `m_m2_${i}` },
+            });
+            await appM2.flushNextBatch();
+          }
+          assert.equal(m2SaveTurns, 2, "M2: SAVE_TOKENS must re-arm and fire again after native compaction lowers input_tokens");
+        } finally {
+          await appM2.shutdown();
+        }
+      } finally {
+        fs.rmSync(root4, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(root2, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -5,7 +5,7 @@ description: Deploy, configure, audit, upgrade, and troubleshoot agy-qqofficialb
 
 # agy-qqofficialbot Setup, Hardening & Troubleshooting Guide
 
-This skill helps operators deploy and maintain `agy-qqofficialbot` safely at the standard 1× `agy` quota rate (never passing `--agent` and never shipping custom agents).
+This skill helps operators deploy and maintain `agy-qqofficialbot` safely, including optional per-turn `--agent` persona isolation (`AGY_AGENT`) and `QQ_SANITIZE_TEXT=1` plain-bubble sanitization.
 
 > **Plugin install safety**: Install this plugin only under your **personal operator/development OS user** via `agy plugin install https://github.com/Twelve-eight/agy-qqofficialbot` (or `agy plugin validate --strict <clean-dir> && agy plugin install <clean-dir>` on a separate clean clone). **Never run `agy plugin install` against or symlink a live deployment directory containing `.env`, `data/`, or `workspace/`**, and do not install this plugin on the dedicated OS user running the headless bot.
 
@@ -24,7 +24,7 @@ This skill helps operators deploy and maintain `agy-qqofficialbot` safely at the
 2. **Configure `~/.gemini/antigravity-cli/settings.json`**:
    Start from `config/agy-settings.example.json` and replace placeholder paths with real paths for the bot OS user:
    - Keep `"enableTerminalSandbox": true` and `"toolPermission": "proceed-in-sandbox"` (or `"request-review"` / `"strict"`).
-   - Keep `"permissions.allow"` strictly limited to the 13 registered `mcp(qqbot/<tool>)` entries (`qq_send_text`, `qq_send_image`, `qq_send_file`, `qq_generate_image`, `qq_recall_message`, `qq_get_recent_messages`, `qq_send_typing`, `qq_save_sticker`, `qq_list_stickers`, `mw`, `web_fetch`, `sts_search_cards`, `sts_send_card`); omitting any registered tool triggers a `[SANDBOX AUDIT WARN]` warning. (The built-in Slay the Spire meme plugin is disabled by default via `STS_MEME_ENABLED=0`.)
+   - Keep `"permissions.allow"` strictly limited to the 16 registered `mcp(qqbot/<tool>)` entries (`qq_send_text`, `qq_send_image`, `qq_send_voice`, `qq_send_video`, `qq_send_file`, `qq_generate_image`, `qq_recall_message`, `qq_get_recent_messages`, `qq_send_typing`, `qq_send_wakeup`, `qq_save_sticker`, `qq_list_stickers`, `mw`, `web_fetch`, `sts_search_cards`, `sts_send_card`); omitting any registered tool triggers a `[SANDBOX AUDIT WARN]` warning. (The built-in Slay the Spire meme plugin is disabled by default via `STS_MEME_ENABLED=0`.)
    - Ensure `"permissions.deny"` covers `BOT_DATA_DIR`, `ENV_FILE`, `antigravity-oauth-token`, `AGY_CLI_HOME` (`read_file` and `write_file`), `/run/credentials` (Linux; mandatory when `CREDENTIALS_DIRECTORY` is set), and all 9 mandatory sensitive home targets (`~/.gemini/config`, `~/.ssh`, `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.zshrc`, `~/.config`, `~/.local`) for both `read_file` and `write_file` (either absolute home paths or `~/` paths are accepted), plus `read_file(/proc)` (Linux) and loopback/cloud-metadata `read_url(...)` rules (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, `169.254.169.254`, `metadata.google.internal`).
 
 3. **Register the authenticated local MCP server**:
@@ -32,6 +32,16 @@ This skill helps operators deploy and maintain `agy-qqofficialbot` safely at the
    ```bash
    MCP_TOKEN_FILE=./data/mcp-auth.token bash config/mcp-register.example.sh
    ```
+
+4. **(Optional) Deploy native `gemini-nyan` custom agent (`AGY_AGENT=gemini-nyan`)**:
+   Under the dedicated bot OS user (never under the root plugin directory):
+   ```bash
+   mkdir -p ~/.gemini/config/agents && chmod 700 ~/.gemini/config/agents
+   cp config/agents/gemini-nyan.md ~/.gemini/config/agents/gemini-nyan.md
+   chmod 600 ~/.gemini/config/agents/gemini-nyan.md
+   agy agents   # verify gemini-nyan is listed
+   ```
+   Set `AGY_AGENT=gemini-nyan` and `QQ_SANITIZE_TEXT=1` in `.env`. The bridge attaches `--agent gemini-nyan` **only** on normal interactive QQ turns; silent digest and `mw`-only memory-save turns omit `--agent`. When pairing with `data/system-prompt.txt`, remove/adjust the "not an anthropomorphized group member" line in `data/system-prompt.txt` so protocol rules do not contradict the persona; if running systemd with `ProtectHome=read-only`, install `~/.gemini/config/agents/gemini-nyan.md` before starting the service, and verify your target `agy` CLI version's custom-agent quota policy. Alternatively, copy `config/system-prompt.gemini-nyan.example.txt` to `data/system-prompt.txt` and leave `AGY_AGENT=` empty.
 
 ## 2. Bootstrapping `OWNER_OPENIDS` and `ALLOWED_GROUPS` via `/myid`
 

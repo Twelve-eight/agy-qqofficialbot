@@ -2,6 +2,23 @@
 
 All notable changes to `agy-qqofficialbot` are documented in this file.
 
+## [Unreleased]
+
+Adds optional per-turn `--agent` persona isolation (`AGY_AGENT`), QQ bubble sanitizer (`QQ_SANITIZE_TEXT`), and 6 opt-in QQ Official Bot API v2 capabilities (expanding `REGISTERED_QQBOT_MCP_TOOLS` from 13 to 16 tools and raising `@tencent-connect/qqbot-nodejs` dependency floor to `^1.1.0`):
+
+### Added
+- **Optional `--agent` Turn Isolation & `gemini-nyan` Template**: Fail-closed `AGY_AGENT` identifier validation, interactive-only `--agent` attachment (omitted on silent digest & `mw`-only memory-save turns), outside-fence trusted `[系统鉴权身份（围栏外可信）]` OWNER header, `config/agents/gemini-nyan.md`, and `config/system-prompt.gemini-nyan.example.txt`.
+- **QQ Bubble Sanitizer (`QQ_SANITIZE_TEXT=1`) & ZWJ-Safe Chunking**: Line-anchored CommonMark fenced code block preservation, math-safe bold/heading stripping (with `preserveMarkdown` mode for Markdown/stream replies), comprehensive bare `http(s)://` URL defanging, and `Intl.Segmenter` grapheme-safe chunking.
+- **6 Opt-In QQ Official Bot API v2 Capabilities**:
+  1. **C2C Typewriter Stream (`C2C_STREAM_ENABLED=1`)**: `agy --output-format stream-json` + `bot.openStream` (`StringDecoder`-safe NDJSON line streaming, tool-step gating, sentinel suppression, multi-frame failure plain fallback).
+  2. **Native Markdown (`QQ_MARKDOWN_SUPPORT=1`)**: Explicit `bot.sendMarkdown` (`msg_type=2`) while keeping SDK `markdownSupport: false` so `bot.sendText` stays guaranteed plain-text `msg_type=0` for fallbacks and slash commands; `isNonFallbackApiError` avoids fallback amplification on 429/50002/timeout/5xx while ignoring OpenID digits in API paths.
+  3. **Safe Inline Keyboard & `INTERACTION_CREATE` (`INTERACTION_ENABLED=1`, `1 << 26`)**: `buildSafeInlineKeyboard` (command + read-only `cmd:` + `<=64B` UTF-8 `ask:`; blocks URL buttons, slash-command clickjacking including zero-width/mention prefixes, and non-owner `enter: true`), `handleInteractionEvent` (types `11`/`12`/`13`/`14`, guild drop, ACK codes `0/1/2/4`, `ask:` forced `isOwner: false`, idempotent dedup).
+  4. **Voice & Video Rich Media (`qq_send_voice`, `qq_send_video`)**: Workspace `realpath` + strict magic-byte validation (QQ-native SILK/AMR/WAV/ID3v2/Layer-III MP3; MP4/MOV/WebM/AVI/FLV) or SSRF-checked HTTPS URL.
+  5. **Group/Friend Lifecycle `rawEvent`**: `GROUP_ADD_ROBOT`, `GROUP_DEL_ROBOT`, `FRIEND_ADD`, `FRIEND_DEL`, and `*_MSG_REJECT`/`*_MSG_RECEIVE` logging, access-gated & deduplicated passive welcome (`WELCOME_GROUP_TEXT`/`WELCOME_C2C_TEXT`), and in-memory buffer cleanup preserving disk archives.
+  6. **C2C Wakeup / Recall (`/wakeup` & `qq_send_wakeup`)**: OWNER-only `/wakeup <p_XX|user_openid> <text>` with error OpenID redaction, plus fail-closed `ALLOW_C2C_WAKEUP=1` MCP tool gated by `turn.hasOwner`, `isSafeOpenId`, `BLOCKED_OPENIDS`, and rollback-safe per-user/global `MAX_WAKEUP_PER_DAY` caps.
+- **Node 18.20.4 Dual-Stack Compatibility**: Explicit `autoSelectFamily: true` in `src/pinned-fetch.mjs` `fetchPinnedOnce`.
+- **Optional Native-Only Compaction & Consecutive Timeout Preservation**: `IDLE_ROTATE_TOKENS`, `SAVE_TOKENS`, and `COMPACT_TOKENS` now accept explicit integer `0` via `parseOptionalPositiveInt` to disable bridge-side auto-compaction/session rotation and rely solely on `agy` native ~500k auto-compaction (with 20% hysteresis re-arming when `SAVE_TOKENS > 0` and `COMPACT_TOKENS = 0`); added `TIMEOUT_RESET_STREAK` (default `2`, range `1..10`) so single slow timeouts preserve `conversationId` and refresh `lastWakeAt` instead of immediately wiping session context.
+
 ## [1.3.0] - 2026-12-04
 
 Adds an optional built-in Slay the Spire (StS1 + StS2 multi-version, including Fool) `"（卡牌名）了"` meme plugin, two new MCP card tools, and an offline local card builder/renderer (strictly zero proprietary game assets in Git):

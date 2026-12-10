@@ -85,6 +85,8 @@ export function fetchPinnedOnce(
         method: "GET",
         servername: sniHost,
         headers: { Host: parsed.host, "User-Agent": userAgent },
+        // Explicit autoSelectFamily: true ensures dual-stack IPv4 fallback works on Node 18.13+ as well as Node 20+
+        autoSelectFamily: true,
         lookup: createPinnedLookup(lookupTargets),
       },
       (res) => {

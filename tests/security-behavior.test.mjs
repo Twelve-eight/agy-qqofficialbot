@@ -13,30 +13,38 @@ import {
   buildAllowedMcpHosts,
   buildCurlProxyConfig,
   buildSafeChildEnv,
+  buildSafeInlineKeyboard,
   checkGroupAccess,
   checkLinuxUsernsPreflight,
   chunkTextSafe,
   createInboundRateLimiter,
   createLinkCodeManager,
+  detectAudioExtByMagic,
   detectImageExtByMagic,
+  detectVideoExtByMagic,
   isDirectOwner,
   isLoopbackHost,
   isOwnerPerson,
   isPathInsideDir,
   isPrivateIp,
+  isSafeMessageId,
+  isSafeOpenId,
   loadSecretWithCredential,
+  parseAgyAgent,
   parseAgyEffort,
   parseAgyMode,
   parseC2cLlmMode,
   parseCrossChatReadAllow,
   parseDotEnvText,
   parseMemoryWritePolicy,
+  parseOptionalPositiveInt,
   parseSessionScope,
   redactIdForLog,
   REGISTERED_QQBOT_MCP_TOOLS,
   resolveAndValidatePublicUrl,
   sanitizeNickname,
   sanitizePromptText,
+  sanitizeQqPlainText,
   sanitizeUrlForLog,
   timingSafeTokenEqual,
   trimBackgroundItemsByBytes,
@@ -273,7 +281,7 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     .map((t) => t.name)
     .sort();
   assert.deepEqual([...REGISTERED_QQBOT_MCP_TOOLS].sort(), schemaToolNames);
-  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 13);
+  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 16);
 
   const allValidMcpAllows = REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`);
   const fullSafeDeny = [
@@ -1446,4 +1454,578 @@ test("M3/M4/M5/M8 & Edge Cases: trailing-dot URL, Teredo, empty root, chunking, 
     ).ok,
     true
   );
+});
+
+// ============================================================================
+// AGY_AGENT fail-closed validation & QQ_SANITIZE_TEXT plain-bubble sanitization
+// ============================================================================
+test("AGY_AGENT validation rejects injection/traversal and accepts strict identifiers", () => {
+  assert.deepEqual(parseAgyAgent(""), { valid: true, value: "", warning: "" });
+  assert.deepEqual(parseAgyAgent("   "), { valid: true, value: "", warning: "" });
+  assert.deepEqual(parseAgyAgent("gemini-nyan"), { valid: true, value: "gemini-nyan", warning: "" });
+  assert.deepEqual(parseAgyAgent("Bot_v2.1"), { valid: true, value: "Bot_v2.1", warning: "" });
+  assert.deepEqual(parseAgyAgent("a".repeat(64)), { valid: true, value: "a".repeat(64), warning: "" });
+
+  for (const bad of [
+    "../foo",
+    "..\\foo",
+    "foo..bar",
+    "--evil",
+    "-flag",
+    ".hidden",
+    "a b",
+    "a/b",
+    "a\\b",
+    "agent\n--dangerously-skip-permissions",
+    "a".repeat(65),
+    "猫娘",
+    true,
+    123,
+    123n,
+    Symbol("bad"),
+    "bad\u2028line\x9b\u202e",
+    ["gemini-nyan"],
+    { name: "gemini-nyan" },
+    (() => {
+      const o = Object.create(null);
+      o.self = o;
+      return o;
+    })(),
+    (() => {
+      const { proxy, revoke } = Proxy.revocable({}, {});
+      revoke();
+      return proxy;
+    })(),
+  ]) {
+    const res = parseAgyAgent(bad);
+    assert.equal(res.valid, false, `Expected AGY_AGENT to be rejected`);
+    assert.equal(res.value, "");
+    assert.match(res.warning, /Invalid AGY_AGENT/);
+    assert.equal(/[\r\n\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(res.warning), false, "warning must escape control/BiDi/line-sep chars");
+  }
+});
+
+test("QQ_SANITIZE_TEXT preserves nested fences, math & ZWJ emoji while defanging all bare URL forms & captions", async () => {
+  const input = [
+    "### 双子星播报 🌟🐱",
+    "这是 **重点加粗**、**a*b** 和 ***粗斜体***，Python 2**3 = 8，而 2**4 = 16，保留 a***b***c 和 ****test****，乘法 2 * 3 * 4，#标签。",
+    "不要用 ``` 符号，参考 https://a.com/x、https://b.com/y，看“https://c.com/1”和《https://d.com/2》。",
+    "连续无路径 https://a.com和https://b.com，逗号 https://c.com,https://d.com，分号 https://e.com;https://f.com，直角引号 https://g.com「https://h.com」。",
+    "跳转 https://a.com/redirect?url=https://b.com和https://c.com 和锚点 https://a.com/#https://b.com/y。",
+    "特殊主机 http://[::ffff:192.0.2.1]:8080/test http://[fe80::1%25eth0]:8080/a http://[fe80::1%25en%200]/a https://@example.com https://user:p@ss@example.com/path http://localhost:8080/api https://my_service.example.com/a https://例子.测试/abc",
+    "句末与邮箱 Visit https://example.com. 看 https://a.com联系foo@bar.com 列表 https://a.com,foo@bar.com 和 https://b.com;foo@bar.com 和 https://c.com(via:foo@bar.com)",
+    "````markdown",
+    "```js",
+    'const keep = "**bold_in_code**";',
+    "### heading_in_code",
+    'const url = "https://keep.in.code/test";',
+    "```",
+    "````",
+    "## 收尾 **完成** ✨👨‍💻",
+  ].join("\n");
+
+  const out = sanitizeQqPlainText(input);
+  assert.ok(out.includes("双子星播报 🌟🐱"));
+  assert.equal(/^###\s+双子星/m.test(out), false);
+  assert.equal(/^##\s+收尾/m.test(out), false);
+  assert.ok(out.includes("这是 重点加粗、a*b 和 粗斜体，Python 2**3 = 8，而 2**4 = 16，保留 a***b***c 和 ****test****，乘法 2 * 3 * 4，#标签。"));
+  assert.ok(out.includes("不要用 ``` 符号，参考 a[.]com/x、b[.]com/y，看“c[.]com/1”和《d[.]com/2》。"));
+  assert.ok(out.includes("连续无路径 a[.]com和b[.]com，逗号 c[.]com,d[.]com，分号 e[.]com;f[.]com，直角引号 g[.]com「h[.]com」。"));
+  assert.ok(out.includes("跳转 a[.]com/redirect?url=b[.]com和c[.]com 和锚点 a[.]com/#b[.]com/y。"));
+  assert.ok(out.includes("[::ffff:192[.]0[.]2[.]1]:8080/test"));
+  assert.ok(out.includes("[fe80::1%25eth0]:8080/a"));
+  assert.ok(out.includes("[fe80::1%25en%200]/a"));
+  assert.ok(out.includes(" example[.]com "));
+  assert.ok(out.includes("user:p@ss@example[.]com/path"));
+  assert.ok(out.includes("localhost:8080/api"));
+  assert.ok(out.includes("my_service[.]example[.]com/a"));
+  assert.ok(out.includes("例子[.]测试/abc"));
+  assert.ok(out.includes("Visit example[.]com. 看 a[.]com联系foo@bar.com 列表 a[.]com,foo@bar.com 和 b[.]com;foo@bar.com 和 c[.]com(via:foo@bar.com)"));
+  assert.ok(out.includes("收尾 完成 ✨👨‍💻"));
+  // Nested 4-backtick code block preserved verbatim
+  assert.ok(
+    out.includes(
+      '````markdown\n```js\nconst keep = "**bold_in_code**";\n### heading_in_code\nconst url = "https://keep.in.code/test";\n```\n````'
+    )
+  );
+  // Outside fenced blocks: ZERO bare http(s)://
+  const outsideCode = out.replace(/````markdown[\s\S]*?````/g, "");
+  assert.equal(/https?:\/\//i.test(outsideCode), false, `found raw URL outside code block: ${outsideCode}`);
+
+  // ZWJ grapheme cluster safety in chunkTextSafe
+  const zwjChunks = chunkTextSafe("1234567890👨‍💻abc", 12);
+  assert.equal(zwjChunks.some((c) => c.includes("👨‍💻")), true, `ZWJ emoji must stay intact, got: ${JSON.stringify(zwjChunks)}`);
+  assert.equal(zwjChunks.some((c) => c.startsWith("\u200d") || c.endsWith("\u200d")), false);
+
+  // Caption sanitization (m2) & qq_send_text dispatcher
+  const sentOn = [];
+  const sentOff = [];
+  const sentImgCaptions = [];
+  const makeTurn = () =>
+    new Map([
+      [
+        "t1",
+        {
+          mode: "answer",
+          allowedTools: new Set(["qq_send_text", "qq_send_image"]),
+          defaultChatKey: "group:G1",
+          channels: new Map([["group:G1", { kind: "group", replyTarget: { scope: "group", targetId: "G1" } }]]),
+          sentCount: 0,
+          sentIds: [],
+          allowSend: true,
+        },
+      ],
+    ]);
+
+  const common = {
+    botName: "GemBot",
+    historyMap: {},
+    maxReplyChars: 16,
+    maxTextChunks: 10,
+    maxSendsPerTurn: 10,
+    checkAndRecordSend: () => ({ allowed: true }),
+    extractRefIdxFromSendResp: () => "",
+    recordRefEntry: () => {},
+    appendHistory: async () => {},
+    validateRemoteUrl: async (u) => ({ url: u }),
+    log: () => {},
+    logWarn: () => {},
+  };
+
+  const dispOn = createMcpToolDispatcher({
+    ...common,
+    activeTurns: makeTurn(),
+    sanitizeText: true,
+    bot: {
+      sendText: async (_t, c) => (sentOn.push(c), { id: `m_${sentOn.length}` }),
+      sendImage: async (_t, _src, opts) => (sentImgCaptions.push(opts?.content || ""), { message: { id: "img_1" } }),
+    },
+  });
+  const dispOff = createMcpToolDispatcher({
+    ...common,
+    activeTurns: makeTurn(),
+    sanitizeText: false,
+    bot: { sendText: async (_t, c) => (sentOff.push(c), { id: `m_${sentOff.length}` }) },
+  });
+
+  const emojiPayload = "### **喵喵**🌟😀😀😀😀 https://a.bc/d";
+  await dispOn("qq_send_text", { turn_id: "t1", text: emojiPayload });
+  await dispOn("qq_send_image", { turn_id: "t1", url: "https://cdn.example.com/1.png", caption: "**看图** https://x.yy/z" });
+  await dispOff("qq_send_text", { turn_id: "t1", text: emojiPayload });
+
+  assert.ok(sentOn.length >= 2, "expected multiple chunks");
+  const joinedOn = sentOn.join("");
+  assert.ok(!joinedOn.includes("###") && !joinedOn.includes("**") && !joinedOn.includes("https://"));
+  assert.ok(joinedOn.includes("a[.]bc/d"));
+  assert.equal(sentImgCaptions[0], "看图 x[.]yy/z", "qq_send_image caption must be sanitized when sanitizeText=true");
+  for (const chunk of sentOn) {
+    for (let i = 0; i < chunk.length; i++) {
+      const code = chunk.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = chunk.charCodeAt(i + 1);
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, "high surrogate must pair with low surrogate");
+        i++;
+      } else {
+        assert.equal(code >= 0xdc00 && code <= 0xdfff, false, "unexpected lone low surrogate");
+      }
+    }
+  }
+  const joinedOff = sentOff.join("");
+  assert.ok(joinedOff.includes("###") && joinedOff.includes("**喵喵**") && joinedOff.includes("https://a.bc/d"));
+});
+
+test("QQ API v2: magic-byte audio/video detection, safe inline keyboard, preserveMarkdown & MCP v2 tools", async () => {
+  // 1. Audio & video magic-byte detection (positive + negative controls)
+  assert.equal(detectAudioExtByMagic(Buffer.concat([Buffer.from([0x02]), Buffer.from("#!SILK_V3")])), ".silk");
+  assert.equal(detectAudioExtByMagic(Buffer.from("#!SILK_V3abc")), ".silk");
+  assert.equal(detectAudioExtByMagic(Buffer.from("#!AMR\n1234")), ".amr");
+  assert.equal(detectAudioExtByMagic(Buffer.from("RIFF1234WAVEfmt ")), ".wav");
+  assert.equal(detectAudioExtByMagic(Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10])), ".mp3");
+  assert.equal(detectAudioExtByMagic(Buffer.from("ID3=plain_text_not_mp3")), null, "m6: plain text starting with ID3 must be rejected");
+  // Non-QQ-native audio containers (OGG/FLAC/M4A) are rejected since QQ sendVoice uploads without transcoding
+  assert.equal(detectAudioExtByMagic(Buffer.from("OggS\x00\x02")), null);
+  assert.equal(detectAudioExtByMagic(Buffer.from("fLaC\x00\x00")), null);
+  assert.equal(detectAudioExtByMagic(Buffer.from("\x00\x00\x00\x18ftypM4A ")), null);
+  // M6: bare MPEG Layer III sync passes, while UTF-16 LE BOM (FF FE) & FF FF must be rejected
+  assert.equal(detectAudioExtByMagic(Buffer.from([0xff, 0xfb, 0x90, 0x00])), ".mp3");
+  assert.equal(detectAudioExtByMagic(Buffer.from([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00])), null, "UTF-16 LE BOM must not match .mp3");
+  assert.equal(detectAudioExtByMagic(Buffer.from([0xff, 0xff, 0xff, 0xff])), null, "0xFF 0xFF must not match .mp3");
+  assert.equal(detectAudioExtByMagic(Buffer.from("not an audio file")), null);
+
+  assert.equal(detectVideoExtByMagic(Buffer.from("\x00\x00\x00\x18ftypisom")), ".mp4");
+  assert.equal(detectVideoExtByMagic(Buffer.from("\x00\x00\x00\x14ftypqt  ")), ".mov");
+  assert.equal(detectVideoExtByMagic(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x00])), ".webm");
+  assert.equal(detectVideoExtByMagic(Buffer.from("RIFF1234AVI LIST")), ".avi");
+  assert.equal(detectVideoExtByMagic(Buffer.from("FLV\x01\x05\x00")), ".flv");
+  assert.equal(detectVideoExtByMagic(Buffer.from("\x00\x00\x00\x18ftypM4A ")), null, "M4A audio must not match video");
+  assert.equal(detectVideoExtByMagic(Buffer.from("\x00\x00\x00\x18ftypheic")), null, "HEIC image must not match video");
+  assert.equal(detectVideoExtByMagic(Buffer.from("XXXXftypisom")), ".mp4");
+  assert.equal(detectVideoExtByMagic(Buffer.from("\x00\x00\x00\x08ftypisom")), null, "undersized ftyp box must be rejected");
+  assert.equal(detectVideoExtByMagic(Buffer.from("plain text")), null);
+
+  // 2. isSafeOpenId & isSafeMessageId (m5: single dot "." rejected)
+  assert.equal(isSafeOpenId("USER_OPENID_12345"), true);
+  assert.equal(isSafeOpenId("../etc/passwd"), false);
+  assert.equal(isSafeOpenId("bad id"), false);
+  assert.equal(isSafeOpenId("a..b"), false);
+  assert.equal(isSafeMessageId("msg_123"), true);
+  assert.equal(isSafeMessageId("."), false);
+  assert.equal(isSafeMessageId(".."), false);
+  assert.equal(isSafeMessageId("a/b"), false);
+
+  // 3. sanitizeQqPlainText({ preserveMarkdown: true }) preserves Markdown while still defanging bare URLs
+  const mdIn = "### **标题**\n访问 https://example.com/a\n```\nhttps://keep.me\n```";
+  const mdOut = sanitizeQqPlainText(mdIn, { preserveMarkdown: true });
+  assert.ok(mdOut.includes("### **标题**"), "preserveMarkdown must keep headings and bold");
+  assert.ok(mdOut.includes("example[.]com/a") && !mdOut.includes("https://example.com"), "preserveMarkdown must still defang bare URLs");
+  assert.ok(mdOut.includes("https://keep.me"), "preserveMarkdown must still preserve fenced code blocks");
+
+  // 4. buildSafeInlineKeyboard (B1 clickjacking defense + M7 UTF-8 ask: support)
+  const kb = buildSafeInlineKeyboard([
+    [
+      { label: "查看状态", action_type: "callback", callback_data: "cmd:/status", style: 1 },
+      { label: "再来一句", command: "给我讲个笑话", enter: true, style: 0 },
+      { label: "快捷提问", action_type: "callback", callback_data: "ask:讲个冷笑话", style: 1 },
+    ],
+  ]);
+  assert.equal(kb.content.rows.length, 1);
+  assert.equal(kb.content.rows[0].buttons.length, 3);
+  assert.equal(kb.content.rows[0].buttons[0].action.type, 1);
+  assert.equal(kb.content.rows[0].buttons[0].action.data, "cmd:/status");
+  assert.equal(kb.content.rows[0].buttons[1].action.type, 2);
+  assert.equal(kb.content.rows[0].buttons[1].action.enter, false, "non-owner default must force enter=false");
+  assert.equal(kb.content.rows[0].buttons[2].action.data, "ask:讲个冷笑话");
+
+  const kbOwnerEnter = buildSafeInlineKeyboard([{ label: "继续", command: "继续讲", enter: true }], { allowAutoEnter: true });
+  assert.equal(kbOwnerEnter.content.rows[0].buttons[0].action.enter, true, "allowAutoEnter permits enter=true on non-slash command");
+
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "钓鱼", url: "https://evil.test" }]), /URL buttons/);
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "钓鱼", action_type: 0, data: "https://evil.test" }]), /URL buttons/);
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "伪装", command: "/reset all" }]), /slash commands/);
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "伪装", command: "<@!123> /wakeup x y" }]), /slash commands/);
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "零宽绕过", command: "\u200b/reset all" }]), /slash commands/);
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "零宽绕过2", command: "<@!123>\u200b/myid" }]), /slash commands/);
+  assert.throws(() => buildSafeInlineKeyboard([{ label: "越权", action_type: "callback", callback_data: "cmd:/reset" }]), /read-only commands/);
+  assert.throws(
+    () => buildSafeInlineKeyboard([{ label: "越界", action_type: "callback", callback_data: "../bad" }]),
+    /callback data/
+  );
+  assert.throws(
+    () => buildSafeInlineKeyboard(Array.from({ length: 6 }, () => [{ label: "x", command: "hi" }])),
+    /at most 5 rows/
+  );
+
+  // 5. MCP dispatcher: Markdown + keyboard + fallback + voice + video + wakeup
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-v2-mcp-"));
+  try {
+    const wsDir = path.join(tmpRoot, "ws");
+    fs.mkdirSync(wsDir, { recursive: true });
+    const voicePath = path.join(wsDir, "hello.silk");
+    const badVoicePath = path.join(wsDir, "fake.silk");
+    const videoPath = path.join(wsDir, "clip.mp4");
+    fs.writeFileSync(voicePath, Buffer.concat([Buffer.from([0x02]), Buffer.from("#!SILK_V3\x00\x01\x02")]));
+    fs.writeFileSync(badVoicePath, Buffer.from("not silk audio"));
+    fs.writeFileSync(videoPath, Buffer.from("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"));
+
+    const calls = [];
+    const recordedHistory = [];
+    let failWakeupOnce = false;
+    let wakeupCount = 0;
+
+    const turns = new Map([
+      [
+        "t_owner",
+        {
+          mode: "answer",
+          allowedTools: new Set(REGISTERED_QQBOT_MCP_TOOLS),
+          defaultChatKey: "c2c:U_OWNER",
+          workspaceDir: wsDir,
+          stickersDir: path.join(wsDir, "stickers"),
+          channels: new Map([["c2c:U_OWNER", { kind: "c2c", replyTarget: { scope: "c2c", targetId: "U_OWNER" } }]]),
+          sentCount: 0,
+          sentIds: [],
+          allowSend: true,
+          hasOwner: true,
+        },
+      ],
+      [
+        "t_user",
+        {
+          mode: "answer",
+          allowedTools: new Set(REGISTERED_QQBOT_MCP_TOOLS),
+          defaultChatKey: "c2c:U_NORMAL",
+          workspaceDir: wsDir,
+          stickersDir: path.join(wsDir, "stickers"),
+          channels: new Map([["c2c:U_NORMAL", { kind: "c2c", replyTarget: { scope: "c2c", targetId: "U_NORMAL" } }]]),
+          sentCount: 0,
+          sentIds: [],
+          allowSend: true,
+          hasOwner: false,
+        },
+      ],
+    ]);
+
+    const disp = createMcpToolDispatcher({
+      botName: "GemBot",
+      activeTurns: turns,
+      historyMap: {},
+      sanitizeText: true,
+      markdownSupport: true,
+      allowC2cWakeup: true,
+      blockedOpenIds: new Set(["U_BLOCKED"]),
+      checkAndRecordDailyWakeup: () => {
+        if (wakeupCount >= 1) return { allowed: false, reason: "daily cap" };
+        wakeupCount += 1;
+        return {
+          allowed: true,
+          rollback() {
+            wakeupCount = Math.max(0, wakeupCount - 1);
+          },
+        };
+      },
+      maxSendsPerTurn: 10,
+      checkAndRecordSend: () => ({ allowed: true }),
+      resolveWorkspaceFile: (p) => path.resolve(wsDir, path.basename(p)),
+      extractRefIdxFromSendResp: () => "",
+      recordRefEntry: () => {},
+      appendHistory: async (_ck, entry) => {
+        recordedHistory.push(entry);
+      },
+      validateRemoteUrl: async (u) => ({ url: u }),
+      log: () => {},
+      logWarn: () => {},
+      bot: {
+        sendMarkdown: async (_t, c, opts) => {
+          calls.push({ fn: "sendMarkdown", c, hasKb: Boolean(opts?.keyboard) });
+          return { id: `md_${calls.length}` };
+        },
+        sendTextWithKeyboard: async (_t, c, kb) => {
+          calls.push({ fn: "sendTextWithKeyboard", c, hasKb: Boolean(kb) });
+          return { id: `kb_${calls.length}` };
+        },
+        sendText: async (_t, c) => {
+          calls.push({ fn: "sendText", c });
+          return { id: `txt_${calls.length}` };
+        },
+        sendVoice: async (_t, src) => {
+          calls.push({ fn: "sendVoice", src });
+          return { message: { id: `voice_${calls.length}` } };
+        },
+        sendVideo: async (_t, src, opts) => {
+          calls.push({ fn: "sendVideo", src, caption: opts?.content });
+          return { message: { id: `video_${calls.length}` } };
+        },
+        sendWakeup: async (t, c) => {
+          if (failWakeupOnce) {
+            failWakeupOnce = false;
+            throw new Error("30-day window expired");
+          }
+          calls.push({ fn: "sendWakeup", t, c });
+          return { id: `wake_${calls.length}` };
+        },
+      },
+    });
+
+    // Markdown + buttons success (preserves **bold** while defanging bare URL)
+    const mdRes = await disp("qq_send_text", {
+      turn_id: "t_owner",
+      text: "**你好** https://a.bc/x",
+      buttons: [{ label: "状态", action_type: "callback", callback_data: "cmd:/status" }],
+    });
+    assert.equal(mdRes.markdown, true);
+    assert.equal(mdRes.keyboard, true);
+    assert.equal(calls.at(-1).fn, "sendMarkdown");
+    assert.equal(calls.at(-1).c, "**你好** a[.]bc/x");
+
+    // Also test Markdown-only recovery when only keyboard fails (m2):
+    const mdOnlyCalls = [];
+    const mdOnlyDisp = createMcpToolDispatcher({
+      botName: "GemBot",
+      activeTurns: turns,
+      historyMap: {},
+      sanitizeText: true,
+      markdownSupport: true,
+      maxSendsPerTurn: 10,
+      checkAndRecordSend: () => ({ allowed: true }),
+      extractRefIdxFromSendResp: () => "",
+      recordRefEntry: () => {},
+      appendHistory: async () => {},
+      log: () => {},
+      logWarn: () => {},
+      bot: {
+        sendMarkdown: async (_t, c, opts) => {
+          if (opts?.keyboard) throw new Error("keyboard permission denied");
+          mdOnlyCalls.push({ fn: "sendMarkdown_no_kb", c });
+          return { id: "md_no_kb_1" };
+        },
+        sendTextWithKeyboard: async () => {
+          mdOnlyCalls.push({ fn: "unexpected_text_kb" });
+          return { id: "bad" };
+        },
+        sendText: async () => {
+          mdOnlyCalls.push({ fn: "unexpected_plain" });
+          return { id: "bad" };
+        },
+      },
+    });
+    const mdOnlyRes = await mdOnlyDisp("qq_send_text", {
+      turn_id: "t_owner",
+      text: "**保留MD** https://m.io/1",
+      buttons: [{ label: "状态", action_type: "callback", callback_data: "cmd:/status" }],
+    });
+    assert.equal(mdOnlyRes.markdown, true, "m2: must preserve Markdown when only keyboard lacks permission");
+    assert.equal(mdOnlyRes.keyboard, false);
+    assert.equal(mdOnlyCalls.length, 1);
+    assert.equal(mdOnlyCalls[0].c, "**保留MD** m[.]io/1");
+
+    // Both Markdown-with-kb and Markdown-without-kb fail (including HTTP 400 whose path embeds an OpenID containing "429") -> sanitized plain sendText fallback (R4 M3)
+    const allFailDisp = createMcpToolDispatcher({
+      botName: "GemBot",
+      activeTurns: turns,
+      historyMap: {},
+      sanitizeText: true,
+      markdownSupport: true,
+      maxSendsPerTurn: 10,
+      checkAndRecordSend: () => ({ allowed: true }),
+      extractRefIdxFromSendResp: () => "",
+      recordRefEntry: () => {},
+      appendHistory: async (_ck, entry) => {
+        recordedHistory.push(entry);
+      },
+      log: () => {},
+      logWarn: () => {},
+      bot: {
+        sendMarkdown: async () => {
+          const e = new Error("API Error [/v2/groups/GRP_429_50002_TEST/messages]: markdown permission denied");
+          e.httpStatus = 400;
+          e.bizCode = 40034090;
+          e.bizMessage = "markdown permission denied";
+          throw e;
+        },
+        sendTextWithKeyboard: async () => {
+          const e = new Error("API Error [/v2/groups/GRP_429_50002_TEST/messages]: keyboard permission denied");
+          e.httpStatus = 400;
+          e.bizCode = 40034091;
+          e.bizMessage = "keyboard permission denied";
+          throw e;
+        },
+        sendText: async (_t, c) => {
+          calls.push({ fn: "sendText", c });
+          return { id: `txt_${calls.length}` };
+        },
+      },
+    });
+    const fbRes = await allFailDisp("qq_send_text", {
+      turn_id: "t_owner",
+      text: "**降级** https://a.bc/y",
+      buttons: [{ label: "状态", action_type: "callback", callback_data: "cmd:/status" }],
+    });
+    assert.equal(fbRes.markdown, false);
+    assert.equal(fbRes.keyboard, false);
+    assert.equal(calls.at(-1).fn, "sendText");
+    assert.equal(calls.at(-1).c, "降级 a[.]bc/y");
+    assert.equal(recordedHistory.at(-1).text, "降级 a[.]bc/y", "m2: fallback history must record sanitized plain text");
+
+    // M2: SDK ApiError with httpStatus: 429 / bizCode: 50002 (even when message lacks "429") must rethrow without fallback amplification
+    const callsBeforeRl = calls.length;
+    const rlDisp = createMcpToolDispatcher({
+      botName: "GemBot",
+      activeTurns: turns,
+      historyMap: {},
+      sanitizeText: true,
+      markdownSupport: true,
+      maxSendsPerTurn: 10,
+      checkAndRecordSend: () => ({ allowed: true }),
+      extractRefIdxFromSendResp: () => "",
+      recordRefEntry: () => {},
+      appendHistory: async () => {},
+      log: () => {},
+      logWarn: () => {},
+      bot: {
+        sendMarkdown: async () => {
+          const e = new Error("API Error [/v2/users/u1/messages]: too many requests");
+          e.httpStatus = 429;
+          e.bizCode = 50002;
+          throw e;
+        },
+        sendTextWithKeyboard: async () => {
+          calls.push({ fn: "unexpected_kb_fallback" });
+          return { id: "bad" };
+        },
+        sendText: async () => {
+          calls.push({ fn: "unexpected_txt_fallback" });
+          return { id: "bad" };
+        },
+      },
+    });
+    await assert.rejects(
+      () =>
+        rlDisp("qq_send_text", {
+          turn_id: "t_owner",
+          text: "测试限流",
+          buttons: [{ label: "状态", action_type: "callback", callback_data: "cmd:/status" }],
+        }),
+      /too many requests/
+    );
+    assert.equal(calls.length, callsBeforeRl, "M2: HTTP 429 / bizCode 50002 must NOT trigger fallback retries");
+
+    // Voice & video magic checks + video caption sanitization
+    await disp("qq_send_voice", { turn_id: "t_owner", local_path: voicePath });
+    assert.equal(calls.at(-1).fn, "sendVoice");
+    await assert.rejects(() => disp("qq_send_voice", { turn_id: "t_owner", local_path: badVoicePath }), /QQ-native audio files/);
+
+    await disp("qq_send_video", { turn_id: "t_owner", local_path: videoPath, caption: "**看片** https://v.io/1" });
+    assert.equal(calls.at(-1).fn, "sendVideo");
+    assert.equal(calls.at(-1).caption, "看片 v[.]io/1");
+
+    // qq_send_wakeup: non-owner denied, blocked denied, failed send rolls back daily quota (M7), owner allowed up to daily cap
+    await assert.rejects(
+      () => disp("qq_send_wakeup", { turn_id: "t_user", user_openid: "U_TARGET_01", text: "hi" }),
+      /verified OWNER/
+    );
+    await assert.rejects(
+      () => disp("qq_send_wakeup", { turn_id: "t_owner", user_openid: "U_BLOCKED", text: "hi" }),
+      /blocked/
+    );
+    failWakeupOnce = true;
+    await assert.rejects(
+      () => disp("qq_send_wakeup", { turn_id: "t_owner", user_openid: "U_TARGET_01", text: "will fail" }),
+      /30-day window expired/
+    );
+    assert.equal(wakeupCount, 0, "M7: failed sendWakeup must roll back daily quota");
+    const wakeRes = await disp("qq_send_wakeup", {
+      turn_id: "t_owner",
+      user_openid: "U_TARGET_01",
+      text: "主人该喝水啦",
+    });
+    assert.equal(wakeRes.ok, true);
+    assert.equal(calls.at(-1).fn, "sendWakeup");
+    await assert.rejects(
+      () => disp("qq_send_wakeup", { turn_id: "t_owner", user_openid: "U_TARGET_01", text: "again" }),
+      /daily cap/
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("parseOptionalPositiveInt: allows explicit 0 to disable while rejecting negative/invalid/below-min values", () => {
+  assert.equal(parseOptionalPositiveInt(undefined, 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt(null, 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("0", 100000, 10000, 5000000), 0);
+  assert.equal(parseOptionalPositiveInt(0, 500000, 10000, 5000000), 0);
+  assert.equal(parseOptionalPositiveInt("+0", 100000, 10000, 5000000), 0);
+  assert.equal(parseOptionalPositiveInt(-0, 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("-0", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("0.0", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("0.5", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("1e-400", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("0x0", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("Infinity", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("-1", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("abc", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("500", 100000, 10000, 5000000), 100000);
+  assert.equal(parseOptionalPositiveInt("250000.9", 100000, 10000, 5000000), 250000);
+  assert.equal(parseOptionalPositiveInt("99999999", 100000, 10000, 5000000), 5000000);
 });

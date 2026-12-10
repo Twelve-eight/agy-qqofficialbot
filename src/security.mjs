@@ -66,6 +66,23 @@ export function parsePositiveInt(raw, fallback, min = 1, max = Number.MAX_SAFE_I
 }
 
 /**
+ * Parse an optional bounded positive integer from env: explicit integer 0 disables;
+ * negative (including -0), non-numeric, float underflow, or below-min values fall back safely to `fallback`.
+ */
+export function parseOptionalPositiveInt(raw, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  if (raw === undefined || raw === null) return fallback;
+  if (Object.is(raw, -0)) return fallback;
+  const trimmed = String(raw).trim();
+  if (trimmed === "" || trimmed.startsWith("-")) return fallback;
+  if (/^\+?0+$/.test(trimmed)) return 0;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return fallback;
+  const floored = Math.floor(n);
+  if (floored < min) return fallback;
+  return Math.min(max, floored);
+}
+
+/**
  * Parse an optional positive integer cap: explicit 0 disables; invalid/non-numeric falls back safely.
  */
 export function parseOptionalCap(raw, defaultWhenEnabled) {
@@ -132,6 +149,54 @@ export function parseAgyEffort(raw) {
       valid: false,
       value: "",
       warning: `Invalid AGY_EFFORT="${raw}". Allowed values: low, medium, high, xhigh, max`,
+    };
+  }
+  return { valid: true, value: val, warning: "" };
+}
+
+function formatInvalidConfigValue(raw) {
+  let text;
+  if (typeof raw === "symbol") {
+    text = String(raw);
+  } else {
+    try {
+      const json = JSON.stringify(raw);
+      text = json === undefined ? String(raw) : json;
+    } catch {
+      try {
+        text = String(raw);
+      } catch {
+        try {
+          text = Object.prototype.toString.call(raw);
+        } catch {
+          text = `[unprintable ${typeof raw}]`;
+        }
+      }
+    }
+  }
+  const escaped = text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (ch) =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+  return escaped.length > 120 ? `${escaped.slice(0, 120)}...` : escaped;
+}
+
+const VALID_AGY_AGENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+export function parseAgyAgent(raw) {
+  if (raw === undefined || raw === null) return { valid: true, value: "", warning: "" };
+  if (typeof raw !== "string") {
+    return {
+      valid: false,
+      value: "",
+      warning: `Invalid AGY_AGENT=${formatInvalidConfigValue(raw)}. Must be a string matching /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/ without "..", leading "-", path separators, or whitespace`,
+    };
+  }
+  const val = raw.trim();
+  if (!val) return { valid: true, value: "", warning: "" };
+  if (!VALID_AGY_AGENT_RE.test(val) || val.includes("..")) {
+    return {
+      valid: false,
+      value: "",
+      warning: `Invalid AGY_AGENT=${formatInvalidConfigValue(raw)}. Must match /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/ without "..", leading "-", path separators, or whitespace`,
     };
   }
   return { valid: true, value: val, warning: "" };
@@ -581,6 +646,282 @@ export function detectImageExtByMagic(buf) {
 }
 
 /**
+ * Detect QQ-native uploadable voice/audio format strictly from magic bytes (SILK, AMR, WAV, MP3).
+ */
+export function detectAudioExtByMagic(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (buf.length >= 10 && buf[0] === 0x02 && buf.subarray(1, 10).toString("ascii") === "#!SILK_V3") {
+    return ".silk";
+  }
+  if (buf.length >= 9 && buf.subarray(0, 9).toString("ascii") === "#!SILK_V3") {
+    return ".silk";
+  }
+  if (buf.length >= 6 && buf.subarray(0, 6).toString("ascii") === "#!AMR\n") return ".amr";
+  if (buf.length >= 9 && buf.subarray(0, 9).toString("ascii") === "#!AMR-WB\n") return ".amr";
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WAVE"
+  ) {
+    return ".wav";
+  }
+  // Standard 10-byte ID3v2 header: "ID3", major version 2..4, revision 0, valid flags (low 4 bits 0), 4 syncsafe size bytes (MSB === 0)
+  if (
+    buf.length >= 10 &&
+    buf.subarray(0, 3).toString("ascii") === "ID3" &&
+    buf[3] >= 2 &&
+    buf[3] <= 4 &&
+    buf[4] === 0 &&
+    (buf[5] & 0x0f) === 0 &&
+    (buf[6] & 0x80) === 0 &&
+    (buf[7] & 0x80) === 0 &&
+    (buf[8] & 0x80) === 0 &&
+    (buf[9] & 0x80) === 0
+  ) {
+    return ".mp3";
+  }
+  // Bare MPEG Audio Layer III frame sync (strict Layer III + valid bitrate & sample rate; rejects UTF-16 LE BOM 0xFF 0xFE and 0xFF 0xFF)
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0xff &&
+    (buf[1] & 0xe0) === 0xe0 &&
+    (buf[1] & 0x18) !== 0x08 &&
+    (buf[1] & 0x06) === 0x02 &&
+    (buf[2] & 0xf0) !== 0x00 &&
+    (buf[2] & 0xf0) !== 0xf0 &&
+    (buf[2] & 0x0c) !== 0x0c
+  ) {
+    return ".mp3";
+  }
+  return null;
+}
+
+const VIDEO_FTYP_BRANDS = new Set([
+  "isom",
+  "iso2",
+  "iso3",
+  "iso4",
+  "iso5",
+  "iso6",
+  "mp41",
+  "mp42",
+  "mp71",
+  "avc1",
+  "av01",
+  "hev1",
+  "hvc1",
+  "M4V ",
+  "f4v ",
+  "3gp4",
+  "3gp5",
+  "3gp6",
+  "3gp7",
+  "3gp8",
+  "3gp9",
+  "3g2a",
+  "msnv",
+  "ndas",
+  "qt  ",
+]);
+
+/**
+ * Detect supported video format strictly from magic bytes (MP4, MOV, WebM/MKV, AVI, FLV).
+ */
+export function detectVideoExtByMagic(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp") {
+    const boxSize = buf.readUInt32BE(0);
+    const brand = buf.subarray(8, 12).toString("ascii");
+    if ((boxSize === 1 || boxSize >= 16) && VIDEO_FTYP_BRANDS.has(brand)) {
+      return brand === "qt  " ? ".mov" : ".mp4";
+    }
+  }
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return ".webm";
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "AVI "
+  ) {
+    return ".avi";
+  }
+  if (buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56 && buf[3] === 0x01) return ".flv";
+  return null;
+}
+
+/**
+ * Strict single-segment QQ openid validator (prevents path/query injection on REST endpoints).
+ */
+export function isSafeOpenId(raw) {
+  return typeof raw === "string" && /^[A-Za-z0-9._-]{4,128}$/.test(raw) && !raw.includes("..");
+}
+
+/**
+ * Strict single-segment message / interaction ID validator (prevents REST path traversal).
+ */
+export const SAFE_MESSAGE_ID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+
+export function isSafeMessageId(raw) {
+  return typeof raw === "string" && raw !== "." && SAFE_MESSAGE_ID_RE.test(raw) && !raw.includes("..");
+}
+
+/**
+ * Read-only slash commands permitted via inline keyboard `cmd:` callbacks (prevents clickjacking escalation).
+ */
+export const SAFE_CALLBACK_COMMANDS = Object.freeze(new Set(["/status", "/whoami"]));
+
+const SAFE_CALLBACK_DATA_RE = /^[A-Za-z0-9:._\/-]{1,64}$/;
+const INVISIBLE_LEADING_RE = /[\u200b-\u200f\u2060\ufeff]/g;
+const MENTION_TAG_STRIP_RE = /<@!?[^>]+>[\s\u00a0\u2005\u200b-\u200f\u2060\ufeff]*/g;
+
+/**
+ * Validate and build a fail-closed QQ InlineKeyboard object from simplified button specs.
+ * Permits ONLY safe non-slash command (`action.type = 2`) and allowlisted callback (`action.type = 1`) buttons;
+ * unconditionally rejects URL jump (`action.type = 0`) buttons, slash-command clickjacking, and oversized grids.
+ */
+export function buildSafeInlineKeyboard(
+  buttons,
+  { maxRows = 5, maxPerRow = 5, maxLabelLen = 24, allowAutoEnter = false } = {}
+) {
+  if (!Array.isArray(buttons) || buttons.length === 0) {
+    throw new Error("buttons must be a non-empty array of button rows or button specs");
+  }
+  const normalizedRows = Array.isArray(buttons[0]) ? buttons : [buttons];
+  if (normalizedRows.length > maxRows) {
+    throw new Error(`buttons supports at most ${maxRows} rows`);
+  }
+
+  let totalButtons = 0;
+  let seq = 0;
+  const rows = [];
+
+  for (let rIdx = 0; rIdx < normalizedRows.length; rIdx++) {
+    const row = normalizedRows[rIdx];
+    if (!Array.isArray(row) || row.length === 0) {
+      throw new Error(`buttons row ${rIdx + 1} must be a non-empty array`);
+    }
+    if (row.length > maxPerRow) {
+      throw new Error(`buttons row ${rIdx + 1} exceeds max ${maxPerRow} buttons per row`);
+    }
+    const outButtons = [];
+    for (let bIdx = 0; bIdx < row.length; bIdx++) {
+      const spec = row[bIdx];
+      if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+        throw new Error(`buttons[${rIdx}][${bIdx}] must be an object`);
+      }
+      if (
+        spec.url !== undefined ||
+        spec.action_type === 0 ||
+        spec.action_type === "0" ||
+        String(spec.action_type || "").toLowerCase() === "url" ||
+        String(spec.type || "").toLowerCase() === "url"
+      ) {
+        throw new Error("URL buttons (action.type=0) are disabled for security");
+      }
+
+      const label = sanitizeNickname(spec.label, maxLabelLen);
+      if (!label) {
+        throw new Error(`buttons[${rIdx}][${bIdx}].label must be non-empty`);
+      }
+      const visitedLabel =
+        spec.visited_label !== undefined ? sanitizeNickname(spec.visited_label, maxLabelLen) || label : label;
+
+      let style = 1;
+      if (spec.style !== undefined) {
+        if (spec.style === 0 || spec.style === "0" || spec.style === "gray") style = 0;
+        else if (spec.style === 1 || spec.style === "1" || spec.style === "blue") style = 1;
+        else throw new Error(`buttons[${rIdx}][${bIdx}].style must be 0 (gray) or 1 (blue)`);
+      }
+
+      const rawKind = spec.action_type ?? spec.type;
+      const hasCallback = typeof spec.callback_data === "string" && spec.callback_data.trim().length > 0;
+      const hasCommand = typeof spec.command === "string" && spec.command.trim().length > 0;
+      let actionType;
+      let actionData;
+
+      if (
+        rawKind === 1 ||
+        rawKind === "1" ||
+        String(rawKind || "").toLowerCase() === "callback" ||
+        (rawKind === undefined && hasCallback && !hasCommand)
+      ) {
+        actionType = 1;
+        const rawCb = String(spec.callback_data ?? spec.data ?? "").trim();
+        if (rawCb.startsWith("cmd:")) {
+          const cmdName = sanitizePromptText(rawCb.slice(4), 32);
+          if (!SAFE_CALLBACK_COMMANDS.has(cmdName)) {
+            throw new Error(
+              `buttons[${rIdx}][${bIdx}] cmd callback only permits read-only commands: ${[...SAFE_CALLBACK_COMMANDS].join(", ")}`
+            );
+          }
+          actionData = `cmd:${cmdName}`;
+        } else if (rawCb.startsWith("ask:")) {
+          const askBody = sanitizePromptText(rawCb.slice(4), 60);
+          if (!askBody || Buffer.byteLength(`ask:${askBody}`, "utf8") > 64) {
+            throw new Error(`buttons[${rIdx}][${bIdx}] ask callback must be non-empty and <= 64 UTF-8 bytes`);
+          }
+          actionData = `ask:${askBody}`;
+        } else {
+          if (!SAFE_CALLBACK_DATA_RE.test(rawCb) || rawCb.includes("..")) {
+            throw new Error(
+              `buttons[${rIdx}][${bIdx}] callback data must match ${SAFE_CALLBACK_DATA_RE} without ".."`
+            );
+          }
+          actionData = rawCb;
+        }
+      } else if (
+        rawKind === undefined ||
+        rawKind === 2 ||
+        rawKind === "2" ||
+        String(rawKind || "").toLowerCase() === "command"
+      ) {
+        actionType = 2;
+        const rawCmd = sanitizePromptText(String(spec.command ?? spec.data ?? "").replace(INVISIBLE_LEADING_RE, ""), 128);
+        if (!rawCmd) {
+          throw new Error(`buttons[${rIdx}][${bIdx}] command data must be non-empty`);
+        }
+        const normalizedCmd = rawCmd.replace(MENTION_TAG_STRIP_RE, "").trim();
+        if (!normalizedCmd || normalizedCmd.startsWith("/")) {
+          throw new Error(`buttons[${rIdx}][${bIdx}] command buttons cannot invoke slash commands ("/...")`);
+        }
+        actionData = rawCmd;
+      } else {
+        throw new Error(`buttons[${rIdx}][${bIdx}] unsupported action_type (allowed: "command" | "callback")`);
+      }
+
+      seq += 1;
+      totalButtons += 1;
+      if (totalButtons > maxRows * maxPerRow) {
+        throw new Error(`buttons exceeds max ${maxRows * maxPerRow} total buttons`);
+      }
+
+      const action = {
+        type: actionType,
+        permission: { type: 2 },
+        data: actionData,
+        unsupport_tips: "当前版本暂不支持该按钮",
+      };
+      if (actionType === 2) {
+        // Auto-send (`enter: true`) is restricted to verified OWNER turns to prevent clickjacking
+        action.enter = Boolean(allowAutoEnter && spec.enter === true);
+      }
+
+      outButtons.push({
+        id: `btn_${seq}`,
+        render_data: {
+          label,
+          visited_label: visitedLabel,
+          style,
+        },
+        action,
+      });
+    }
+    rows.push({ buttons: outButtons });
+  }
+
+  return { content: { rows } };
+}
+
+/**
  * Constant-time token comparison via SHA-256 digest normalization.
  */
 export function timingSafeTokenEqual(provided, expected) {
@@ -663,8 +1004,92 @@ export function sanitizeMultilineUntrusted(raw) {
   return String(raw || "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ");
 }
 
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("und", { granularity: "grapheme" })
+    : null;
+
 /**
- * Split text into chunks without splitting UTF-16 surrogate pairs.
+ * Sanitize plain-text QQ bubbles when QQ_SANITIZE_TEXT=1:
+ * - Preserves line-anchored CommonMark fenced code blocks (``` / ```` nesting) and Unicode/emoji verbatim.
+ * - Outside fenced code blocks, strips Markdown ATX headings (`### `), paired `***...***` and `**...**`
+ *   (without clobbering arithmetic like `2**3` or lone `*`), and defangs bare `http(s)://` URLs
+ *   (including CJK-delimited lists, query-embedded URLs, IPv4-mapped IPv6, userinfo, single-label & IDN hosts).
+ */
+export function sanitizeQqPlainText(raw, { preserveMarkdown = false } = {}) {
+  const str = String(raw ?? "");
+  if (!str) return "";
+
+  const lines = str.split(/\r?\n/);
+  const parts = [];
+  let buf = [];
+  let inCode = false;
+  let openFenceLen = 0;
+
+  const flushBuf = (isCode) => {
+    if (buf.length === 0) return;
+    parts.push({ isCode, text: buf.join("\n") });
+    buf = [];
+  };
+
+  for (const line of lines) {
+    if (!inCode) {
+      const openMatch = line.match(/^[ \t]{0,3}(`{3,})([^`]*)$/);
+      if (openMatch) {
+        flushBuf(false);
+        inCode = true;
+        openFenceLen = openMatch[1].length;
+        buf.push(line);
+        continue;
+      }
+      buf.push(line);
+    } else {
+      buf.push(line);
+      const closeMatch = line.match(/^[ \t]{0,3}(`{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1].length >= openFenceLen) {
+        flushBuf(true);
+        inCode = false;
+        openFenceLen = 0;
+      }
+    }
+  }
+  flushBuf(inCode);
+
+  const BARE_URL_RE =
+    /https?:\/\/(?:([A-Za-z0-9._~:%@+-]*)@)?(\[[0-9a-fA-F:.]+(?:%(?:25)?(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+)?\]|(?:(?!https?:\/\/)[^\s/?#<>()（）\[\]【】「」『』"'“”‘’《》，。！？；：、…—,:;!|{}*`@])+)(:\d{1,5})?((?:[/?#](?:(?![\s<>()（）\[\]【】「」『』"'“”‘’《》，。！？；：、…—]|https?:\/\/).)*)?)/gi;
+
+  return parts
+    .map((seg) => {
+      if (seg.isCode) return seg.text;
+      let t = seg.text;
+      if (!preserveMarkdown) {
+        // Strip line-leading Markdown headings (# .. ###### followed by space/tab)
+        t = t.replace(/^([ \t]*)#{1,6}[ \t]+/gm, "$1");
+        // Strip paired bold-italic ***...*** and bold **...** without clobbering math (2**3) or adjacent ***/****
+        t = t.replace(/(?<![0-9A-Za-z_*])\*\*\*(?!\*|\s)((?:(?!\*\*\*)[^\r\n])*?[^\s*])\*\*\*(?![0-9A-Za-z_*])/g, "$1");
+        t = t.replace(/(?<![0-9A-Za-z_*])\*\*(?!\*|\s)((?:(?!\*\*)[^\r\n])*?[^\s*])\*\*(?![0-9A-Za-z_*])/g, "$1");
+      }
+      // Defang bare http(s):// URLs (strips protocol + escapes host dots; preserves trailing sentence dot on bare hosts)
+      t = t.replace(BARE_URL_RE, (_full, userinfo = "", host = "", port = "", rest = "") => {
+        let cleanHost = host;
+        let trailingDots = "";
+        if (!port && !rest && !cleanHost.startsWith("[")) {
+          const dotMatch = cleanHost.match(/\.+$/);
+          if (dotMatch) {
+            trailingDots = dotMatch[0];
+            cleanHost = cleanHost.slice(0, -trailingDots.length);
+          }
+        }
+        const safeHost = cleanHost.replace(/\./g, "[.]");
+        return `${userinfo ? `${userinfo}@` : ""}${safeHost}${trailingDots}${port || ""}${rest || ""}`;
+      });
+      return t;
+    })
+    .join("\n");
+}
+
+/**
+ * Split text into chunks without splitting UTF-16 surrogate pairs or grapheme clusters (ZWJ emoji).
  */
 export function chunkTextSafe(text, maxLen) {
   const clean = String(text || "").trim();
@@ -675,11 +1100,26 @@ export function chunkTextSafe(text, maxLen) {
   let rest = clean;
   while (rest.length > cap) {
     let cut = rest.lastIndexOf("\n", cap);
-    if (cut < cap * 0.5) cut = cap;
-    const prevCode = rest.charCodeAt(cut - 1);
-    const nextCode = rest.charCodeAt(cut);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
-      cut -= 1;
+    if (cut < cap * 0.5) {
+      if (GRAPHEME_SEGMENTER) {
+        let safeCut = 0;
+        for (const seg of GRAPHEME_SEGMENTER.segment(rest)) {
+          const end = seg.index + seg.segment.length;
+          if (end > cap) {
+            if (safeCut === 0) safeCut = end;
+            break;
+          }
+          safeCut = end;
+        }
+        cut = safeCut;
+      } else {
+        cut = cap;
+        const prevCode = rest.charCodeAt(cut - 1);
+        const nextCode = rest.charCodeAt(cut);
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+          cut -= 1;
+        }
+      }
     }
     if (cut <= 0) cut = Math.min(2, rest.length);
     const head = rest.slice(0, cut).trim();
@@ -1217,11 +1657,14 @@ function auditDenyEntryCovers(entry, targetPath, targetKind = "dir") {
 export const REGISTERED_QQBOT_MCP_TOOLS = Object.freeze([
   "qq_send_text",
   "qq_send_image",
+  "qq_send_voice",
+  "qq_send_video",
   "qq_send_file",
   "qq_generate_image",
   "qq_recall_message",
   "qq_get_recent_messages",
   "qq_send_typing",
+  "qq_send_wakeup",
   "qq_save_sticker",
   "qq_list_stickers",
   "mw",

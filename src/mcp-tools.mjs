@@ -2,9 +2,16 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { formatCardHistoryNote, formatCardText } from "./plugins/sts-meme/responder.mjs";
 import {
+  buildSafeInlineKeyboard,
   chunkTextSafe,
+  detectAudioExtByMagic,
   detectImageExtByMagic,
+  detectVideoExtByMagic,
+  isSafeMessageId,
+  isSafeOpenId,
+  redactIdForLog,
   resolveAndValidatePublicUrl,
+  sanitizeQqPlainText,
   sanitizeUrlForLog,
 } from "./security.mjs";
 
@@ -28,12 +35,12 @@ export function buildMcpToolsSchema({
     {
       name: "qq_send_text",
       description:
-        "Send a plain text reply to a QQ chat in the current turn. Call ONLY when you genuinely decide to speak; omit calling any send tool to stay silent.",
+        "Send a text (or native Markdown when enabled) reply to a QQ chat in the current turn, optionally with safe command/callback inline keyboard buttons. Call ONLY when you genuinely decide to speak; omit calling any send tool to stay silent.",
       inputSchema: {
         type: "object",
         properties: {
           turn_id: { type: "string", description: "The turn_id provided in the current turn file." },
-          text: { type: "string", description: "Concise plain text to send to QQ (avoid Markdown tables)." },
+          text: { type: "string", description: "Concise reply text to send to QQ (avoid wide Markdown tables)." },
           chat: {
             type: "string",
             description: "Target channel key (e.g. group:... or c2c:...) authorized in this turn.",
@@ -42,6 +49,15 @@ export function buildMcpToolsSchema({
             type: "integer",
             description: "Optional 1-based index within that channel's direct-@ list.",
             minimum: 1,
+          },
+          markdown: {
+            type: "boolean",
+            description: "Optional: request native QQ Markdown (msg_type=2) when QQ_MARKDOWN_SUPPORT=1; falls back to plain text if unsupported.",
+          },
+          buttons: {
+            type: "array",
+            description:
+              "Optional safe inline keyboard buttons (array of button objects or rows of button objects; max 5x5). Each button supports { label, visited_label?, style?: 0|1, action_type?: 'command'|'callback', command?, callback_data?, enter? }. URL buttons are disabled.",
           },
         },
         required: ["turn_id", "text"],
@@ -56,8 +72,42 @@ export function buildMcpToolsSchema({
         properties: {
           turn_id: { type: "string", description: "The turn_id for the current turn." },
           chat: { type: "string", description: "Optional target channel key authorized in this turn." },
+          reply_index: { type: "integer", description: "Optional 1-based index within that channel's direct-@ list.", minimum: 1 },
           local_path: { type: "string", description: "Path to a local image file (mutually exclusive with url)." },
           url: { type: "string", description: "Public HTTPS image URL (mutually exclusive with local_path)." },
+          caption: { type: "string", description: "Optional short caption text." },
+        },
+        required: ["turn_id"],
+      },
+    },
+    {
+      name: "qq_send_voice",
+      description:
+        "Upload and send a verified QQ-native voice/audio message (magic-byte checked silk/amr/wav/mp3; uploaded as-is without transcoding) from the active workspace or a public HTTPS URL.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          chat: { type: "string", description: "Optional target channel key authorized in this turn." },
+          reply_index: { type: "integer", description: "Optional 1-based index within that channel's direct-@ list.", minimum: 1 },
+          local_path: { type: "string", description: "Path to a local audio file (mutually exclusive with url)." },
+          url: { type: "string", description: "Public HTTPS audio URL (mutually exclusive with local_path)." },
+        },
+        required: ["turn_id"],
+      },
+    },
+    {
+      name: "qq_send_video",
+      description:
+        "Upload and send a verified video message (magic-byte checked mp4/mov/webm/avi/flv) from the active workspace or a public HTTPS URL.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          chat: { type: "string", description: "Optional target channel key authorized in this turn." },
+          reply_index: { type: "integer", description: "Optional 1-based index within that channel's direct-@ list.", minimum: 1 },
+          local_path: { type: "string", description: "Path to a local video file (mutually exclusive with url)." },
+          url: { type: "string", description: "Public HTTPS video URL (mutually exclusive with local_path)." },
           caption: { type: "string", description: "Optional short caption text." },
         },
         required: ["turn_id"],
@@ -90,6 +140,7 @@ export function buildMcpToolsSchema({
         properties: {
           turn_id: { type: "string", description: "The turn_id for the current turn." },
           chat: { type: "string", description: "Optional target channel key authorized in this turn." },
+          reply_index: { type: "integer", description: "Optional 1-based index within that channel's direct-@ list.", minimum: 1 },
           local_path: { type: "string", description: "Path to a local file (mutually exclusive with url)." },
           url: { type: "string", description: "Public HTTPS file URL (mutually exclusive with local_path)." },
           file_name: { type: "string", description: "Optional display file name." },
@@ -141,6 +192,20 @@ export function buildMcpToolsSchema({
           duration_sec: { type: "integer", description: "Duration in seconds (1-60, default 15).", minimum: 1, maximum: 60 },
         },
         required: ["turn_id"],
+      },
+    },
+    {
+      name: "qq_send_wakeup",
+      description:
+        "Send a C2C proactive wakeup/recall message (is_wakeup=true) to a user_openid within the 30-day window. Disabled by default (requires ALLOW_C2C_WAKEUP=1, verified OWNER turn, and daily cap).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          user_openid: { type: "string", description: "Target C2C user_openid." },
+          text: { type: "string", description: "Concise wakeup/recall message text." },
+        },
+        required: ["turn_id", "user_openid", "text"],
       },
     },
     {
@@ -239,7 +304,29 @@ export function buildMcpToolsSchema({
   ];
 }
 
-const SAFE_MESSAGE_ID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+function isNonFallbackApiError(err) {
+  if (!err) return false;
+  const hasHttpStatus = err.httpStatus !== undefined || err.status !== undefined;
+  const status = Number(err.httpStatus ?? err.status ?? -1);
+  const biz = Number(err.bizCode ?? err.code ?? err.err_code ?? 0);
+  // Short-circuit fallback on rate-limit (429 / 50002 / 100001), network/timeout (httpStatus === 0), or 5xx
+  if (status === 429 || (hasHttpStatus && status === 0) || status >= 500 || biz === 50002 || biz === 100001) {
+    return true;
+  }
+  // Strip bracketed API path `[...]` (which may embed arbitrary 32-char OpenIDs containing "429"/"50002")
+  const rawMsg =
+    typeof err.bizMessage === "string" && err.bizMessage.trim()
+      ? err.bizMessage
+      : String(err.message || err).replace(/\[[^\]]*\]/g, " ");
+  if (hasHttpStatus && status >= 400 && status < 500) {
+    return /rate.?limit|too many requests|frequency|freq\s*limit|限流|频繁|timed?\s*out|abort|ECONNRESET|ETIMEDOUT/i.test(
+      rawMsg
+    );
+  }
+  return /\b(?:429|50002|100001)\b|rate.?limit|too many requests|frequency|freq\s*limit|限流|频繁|timed?\s*out|abort|ECONNRESET|ETIMEDOUT/i.test(
+    rawMsg
+  );
+}
 
 /**
  * Create the authorized MCP tool call dispatcher (fixes B2, S3, M1, M2, M3, M5, M7, M9).
@@ -255,6 +342,11 @@ export function createMcpToolDispatcher({
   allowBrainImages = false,
   maxReplyChars = 1800,
   maxTextChunks = 3,
+  sanitizeText = false,
+  markdownSupport = false,
+  allowC2cWakeup = false,
+  blockedOpenIds = new Set(),
+  checkAndRecordDailyWakeup = () => ({ allowed: true }),
   maxSendsPerTurn = 5,
   maxImageGenPerTurn = 1,
   validateImageGenArgs = null,
@@ -316,6 +408,14 @@ export function createMcpToolDispatcher({
       return ch.batchTargets[replyIndex - 1];
     }
     return ch.replyTarget;
+  }
+
+  function formatOutboundText(raw, limit = 0, { preserveMarkdown = false } = {}) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) return "";
+    const cleaned = sanitizeText ? sanitizeQqPlainText(trimmed, { preserveMarkdown }).trim() : trimmed;
+    if (!cleaned) return "";
+    return limit > 0 ? chunkTextSafe(cleaned, limit)[0] || "" : cleaned;
   }
 
   return async function handleMcpToolCall(name, args = {}) {
@@ -399,6 +499,73 @@ export function createMcpToolDispatcher({
       throw new Error("Sending to QQ is disabled during internal background-digest or memory-save turns");
     }
 
+    if (name === "qq_send_wakeup") {
+      if (!allowC2cWakeup) {
+        throw new Error("qq_send_wakeup is disabled (set ALLOW_C2C_WAKEUP=1 to enable)");
+      }
+      if (!turn.hasOwner) {
+        throw new Error("qq_send_wakeup is restricted to verified OWNER turns");
+      }
+      const openid = typeof args.user_openid === "string" ? args.user_openid.trim() : "";
+      if (!isSafeOpenId(openid)) {
+        throw new Error("Invalid user_openid format");
+      }
+      if (blockedOpenIds instanceof Set && blockedOpenIds.has(openid)) {
+        throw new Error("Target user_openid is blocked");
+      }
+      if (typeof bot.sendWakeup !== "function") {
+        throw new Error("Current QQBot instance does not support sendWakeup");
+      }
+      const wakeupText = formatOutboundText(args.text, maxReplyChars);
+      if (!wakeupText) throw new Error("text must be non-empty");
+      if (turn.sentCount >= maxSendsPerTurn) {
+        throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
+      }
+      const targetChatKey = `c2c:${openid}`;
+      // Reserve daily wakeup BEFORE send rate-limit so denied daily cap doesn't burn 10s send slots; rollback on send error
+      const daily = checkAndRecordDailyWakeup(openid);
+      if (!daily.allowed) {
+        throw new Error(daily.reason || "Daily C2C wakeup limit reached");
+      }
+      const rl = checkAndRecordSend(targetChatKey);
+      if (!rl.allowed) {
+        daily.rollback?.();
+        throw new Error(rl.reason);
+      }
+      turn.sentCount += 1;
+      let resp;
+      try {
+        resp = await bot.sendWakeup({ scope: "c2c", targetId: openid }, wakeupText);
+      } catch (err) {
+        turn.sentCount = Math.max(0, turn.sentCount - 1);
+        daily.rollback?.();
+        throw err;
+      }
+      const mid = resp?.id || "";
+      const refIdx = extractRefIdxFromSendResp(resp);
+      if (mid) turn.sentIds.push(`${targetChatKey}:${mid}`);
+      recordRefEntry({
+        msgIdx: refIdx,
+        messageId: mid,
+        chatKey: targetChatKey,
+        senderName: botName,
+        personId: "bot",
+        isBot: true,
+        text: wakeupText,
+        files: [],
+        ts: Date.now(),
+      });
+      await appendHistory(targetChatKey, {
+        ts: new Date().toISOString(),
+        tsMs: Date.now(),
+        role: "bot",
+        text: `[wakeup] ${wakeupText}`,
+        messageId: mid || undefined,
+      });
+      log(`[MCP] qq_send_wakeup target=${redactIdForLog(openid)} mid=${mid} sentCount=${turn.sentCount}`);
+      return { ok: true, chat: targetChatKey, message_id: mid, sent_count: turn.sentCount };
+    }
+
     const { chatKey, ch } = resolveChannelFromTurn(turn, args.chat, { allowCrossRead: false });
 
     if (name === "qq_send_typing") {
@@ -413,7 +580,7 @@ export function createMcpToolDispatcher({
     if (name === "qq_recall_message") {
       const mid = String(args.message_id || "").trim();
       // Strict single-segment ID validation prevents authenticated REST DELETE path traversal (fixes B2)
-      if (!mid || !SAFE_MESSAGE_ID_RE.test(mid) || mid.includes("..")) {
+      if (!isSafeMessageId(mid)) {
         throw new Error("Invalid message_id format (must be a single safe identifier segment)");
       }
       const ownedByTurn =
@@ -465,7 +632,7 @@ export function createMcpToolDispatcher({
         const rl = checkAndRecordSend(chatKey);
         if (!rl.allowed) throw new Error(rl.reason);
         turn.sentCount += 1;
-        const caption = typeof args.caption === "string" && args.caption.trim() ? args.caption.trim() : undefined;
+        const caption = formatOutboundText(args.caption, maxReplyChars) || undefined;
         let resp;
         try {
           resp = await bot.sendImage(
@@ -524,7 +691,12 @@ export function createMcpToolDispatcher({
     }
 
     if (name === "qq_send_text") {
-      const text = typeof args.text === "string" ? args.text.trim() : "";
+      const wantMarkdown = Boolean(markdownSupport) && args.markdown !== false && typeof bot.sendMarkdown === "function";
+      const inlineKeyboard =
+        args.buttons !== undefined && args.buttons !== null
+          ? buildSafeInlineKeyboard(args.buttons, { allowAutoEnter: Boolean(turn.hasOwner) })
+          : null;
+      const text = formatOutboundText(args.text, 0, { preserveMarkdown: wantMarkdown });
       if (!text) throw new Error("text must be non-empty");
       const target = pickReplyTarget(ch, args.reply_index);
       const allChunks = chunkTextSafe(text, maxReplyChars);
@@ -538,15 +710,70 @@ export function createMcpToolDispatcher({
       }
       const ids = [];
       let sentChunks = 0;
-      for (const chunk of chunks) {
+      let usedMarkdown = false;
+      let usedKeyboard = false;
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const chunk = chunks[cIdx];
+        const attachKeyboard = inlineKeyboard && cIdx === chunks.length - 1 ? inlineKeyboard : null;
         // Reserve send slot synchronously BEFORE await (fixes M9 concurrent send race)
         if (turn.sentCount >= maxSendsPerTurn) break;
         const rl = checkAndRecordSend(chatKey);
         if (!rl.allowed) throw new Error(rl.reason);
         turn.sentCount += 1;
         let resp;
+        let actualSentText = chunk;
         try {
-          resp = await bot.sendText(target, chunk);
+          if (wantMarkdown) {
+            try {
+              resp = await bot.sendMarkdown(target, chunk, attachKeyboard ? { keyboard: attachKeyboard } : undefined);
+              usedMarkdown = true;
+              if (attachKeyboard) usedKeyboard = true;
+            } catch (mdErr) {
+              if (isNonFallbackApiError(mdErr)) throw mdErr;
+              // If keyboard was attached, first try Markdown WITHOUT keyboard (preserves Markdown when only keyboard lacks permission)
+              let recoveredMdOnly = false;
+              if (attachKeyboard) {
+                try {
+                  logWarn(`[KEYBOARD FALLBACK] chat=${chatKey} (retrying Markdown without keyboard): ${mdErr?.message || mdErr}`);
+                  resp = await bot.sendMarkdown(target, chunk);
+                  usedMarkdown = true;
+                  recoveredMdOnly = true;
+                } catch (mdOnlyErr) {
+                  if (isNonFallbackApiError(mdOnlyErr)) throw mdOnlyErr;
+                  logWarn(`[MARKDOWN FALLBACK] chat=${chatKey}: ${mdOnlyErr?.message || mdOnlyErr}`);
+                }
+              } else {
+                logWarn(`[MARKDOWN FALLBACK] chat=${chatKey}: ${mdErr?.message || mdErr}`);
+              }
+              if (!recoveredMdOnly) {
+                const plainChunk = sanitizeText ? sanitizeQqPlainText(chunk).trim() || chunk : chunk;
+                actualSentText = plainChunk;
+                if (attachKeyboard && typeof bot.sendTextWithKeyboard === "function") {
+                  try {
+                    resp = await bot.sendTextWithKeyboard(target, plainChunk, attachKeyboard);
+                    usedKeyboard = true;
+                  } catch (kbErr) {
+                    if (isNonFallbackApiError(kbErr)) throw kbErr;
+                    logWarn(`[KEYBOARD FALLBACK] chat=${chatKey}: ${kbErr?.message || kbErr}`);
+                    resp = await bot.sendText(target, plainChunk);
+                  }
+                } else {
+                  resp = await bot.sendText(target, plainChunk);
+                }
+              }
+            }
+          } else if (attachKeyboard && typeof bot.sendTextWithKeyboard === "function") {
+            try {
+              resp = await bot.sendTextWithKeyboard(target, chunk, attachKeyboard);
+              usedKeyboard = true;
+            } catch (kbErr) {
+              if (isNonFallbackApiError(kbErr)) throw kbErr;
+              logWarn(`[KEYBOARD FALLBACK] chat=${chatKey}: ${kbErr?.message || kbErr}`);
+              resp = await bot.sendText(target, chunk);
+            }
+          } else {
+            resp = await bot.sendText(target, chunk);
+          }
         } catch (err) {
           turn.sentCount = Math.max(0, turn.sentCount - 1);
           throw err;
@@ -565,7 +792,7 @@ export function createMcpToolDispatcher({
           senderName: botName,
           personId: "bot",
           isBot: true,
-          text: chunk,
+          text: actualSentText,
           files: [],
           ts: Date.now(),
         });
@@ -573,12 +800,14 @@ export function createMcpToolDispatcher({
           ts: new Date().toISOString(),
           tsMs: Date.now(),
           role: "bot",
-          text: chunk,
+          text: actualSentText,
           messageId: mid || undefined,
         });
       }
       const remainingNotSent = allChunks.length - sentChunks;
-      log(`[MCP] qq_send_text chat=${chatKey} sentChunks=${sentChunks}/${allChunks.length} sentCount=${turn.sentCount}`);
+      log(
+        `[MCP] qq_send_text chat=${chatKey} sentChunks=${sentChunks}/${allChunks.length} md=${usedMarkdown} kb=${usedKeyboard} sentCount=${turn.sentCount}`
+      );
       return {
         ok: true,
         chat: chatKey,
@@ -586,12 +815,14 @@ export function createMcpToolDispatcher({
         sent_count: turn.sentCount,
         sent_chunks: sentChunks,
         total_chunks: allChunks.length,
+        markdown: usedMarkdown,
+        keyboard: usedKeyboard,
         truncated: remainingNotSent > 0,
         dropped_chunks: remainingNotSent,
       };
     }
 
-    if (name === "qq_send_image" || name === "qq_send_file") {
+    if (name === "qq_send_image" || name === "qq_send_voice" || name === "qq_send_video" || name === "qq_send_file") {
       const hasLocal = typeof args.local_path === "string" && args.local_path.trim().length > 0;
       const hasUrl = typeof args.url === "string" && args.url.trim().length > 0;
       if (hasLocal === hasUrl) {
@@ -606,13 +837,20 @@ export function createMcpToolDispatcher({
           allowStickersDir: name === "qq_send_image",
           blockPrivateWorkspaceFiles: true,
         });
-        if (name === "qq_send_image") {
+        if (name === "qq_send_image" || name === "qq_send_voice" || name === "qq_send_video") {
           const fh = await fsp.open(resolvedPath, "r");
           try {
             const head = Buffer.alloc(16);
             const { bytesRead } = await fh.read(head, 0, 16, 0);
-            if (!detectImageExtByMagic(head.subarray(0, bytesRead))) {
+            const slice = head.subarray(0, bytesRead);
+            if (name === "qq_send_image" && !detectImageExtByMagic(slice)) {
               throw new Error("qq_send_image only permits valid image files (jpg, png, gif, webp magic bytes)");
+            }
+            if (name === "qq_send_voice" && !detectAudioExtByMagic(slice)) {
+              throw new Error("qq_send_voice only permits QQ-native audio files (silk, amr, wav, mp3 magic bytes)");
+            }
+            if (name === "qq_send_video" && !detectVideoExtByMagic(slice)) {
+              throw new Error("qq_send_video only permits valid video files (mp4, mov, webm, avi, flv magic bytes)");
             }
           } finally {
             await fh.close().catch(() => {});
@@ -630,11 +868,22 @@ export function createMcpToolDispatcher({
       const rl = checkAndRecordSend(chatKey);
       if (!rl.allowed) throw new Error(rl.reason);
       turn.sentCount += 1;
-      const caption = typeof args.caption === "string" && args.caption.trim() ? args.caption.trim() : undefined;
+      const target = pickReplyTarget(ch, args.reply_index);
+      const caption = name === "qq_send_voice" ? undefined : formatOutboundText(args.caption, maxReplyChars) || undefined;
       let resp;
       try {
         if (name === "qq_send_image") {
-          resp = await bot.sendImage(ch.replyTarget, source, caption ? { content: caption } : undefined);
+          resp = await bot.sendImage(target, source, caption ? { content: caption } : undefined);
+        } else if (name === "qq_send_voice") {
+          if (typeof bot.sendVoice !== "function") {
+            throw new Error("Current QQBot instance does not support sendVoice");
+          }
+          resp = await bot.sendVoice(target, source);
+        } else if (name === "qq_send_video") {
+          if (typeof bot.sendVideo !== "function") {
+            throw new Error("Current QQBot instance does not support sendVideo");
+          }
+          resp = await bot.sendVideo(target, source, caption ? { content: caption } : undefined);
         } else {
           const fileName =
             typeof args.file_name === "string" && args.file_name.trim()
@@ -642,7 +891,7 @@ export function createMcpToolDispatcher({
               : hasLocal
                 ? path.basename(source.localPath)
                 : undefined;
-          resp = await bot.sendFile(ch.replyTarget, source, {
+          resp = await bot.sendFile(target, source, {
             ...(fileName ? { fileName } : {}),
             ...(caption ? { content: caption } : {}),
           });
@@ -654,6 +903,14 @@ export function createMcpToolDispatcher({
       const mid = resp?.message?.id || "";
       const refIdx = extractRefIdxFromSendResp(resp);
       if (mid) turn.sentIds.push(`${chatKey}:${mid}`);
+      const mediaKind =
+        name === "qq_send_image"
+          ? "image"
+          : name === "qq_send_voice"
+            ? "voice"
+            : name === "qq_send_video"
+              ? "video"
+              : "file";
       recordRefEntry({
         msgIdx: refIdx,
         messageId: mid,
@@ -662,7 +919,7 @@ export function createMcpToolDispatcher({
         personId: "bot",
         isBot: true,
         text: caption || `[${name}] ${hasLocal ? path.basename(source.localPath) : sanitizeUrlForLog(source.url)}`,
-        files: hasLocal ? [{ path: source.localPath, contentType: name === "qq_send_image" ? "image" : "file", size: 0 }] : [],
+        files: hasLocal ? [{ path: source.localPath, contentType: mediaKind, size: 0 }] : [],
         ts: Date.now(),
       });
       await appendHistory(chatKey, {
@@ -707,10 +964,7 @@ export function createMcpToolDispatcher({
       if (!rl.allowed) throw new Error(rl.reason);
       turn.sentCount += 1;
 
-      const caption =
-        typeof args.caption === "string" && args.caption.trim()
-          ? args.caption.trim().slice(0, maxReplyChars)
-          : "";
+      const caption = formatOutboundText(args.caption, maxReplyChars);
 
       let resp;
       let sentImage = false;
@@ -725,11 +979,11 @@ export function createMcpToolDispatcher({
             sentImage = true;
           } catch (imgErr) {
             logWarn(`[MCP] sts_send_card image failed, falling back to text: ${imgErr?.message || imgErr}`);
-            const fallbackText = formatCardText(resolved.card, { alternates: resolved.alternates });
+            const fallbackText = formatOutboundText(formatCardText(resolved.card, { alternates: resolved.alternates }));
             resp = await bot.sendText(target, caption ? `${caption}\n${fallbackText}` : fallbackText);
           }
         } else {
-          const fallbackText = formatCardText(resolved.card, { alternates: resolved.alternates });
+          const fallbackText = formatOutboundText(formatCardText(resolved.card, { alternates: resolved.alternates }));
           resp = await bot.sendText(target, caption ? `${caption}\n${fallbackText}` : fallbackText);
         }
       } catch (err) {
