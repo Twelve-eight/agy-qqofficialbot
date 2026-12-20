@@ -39,7 +39,7 @@
   - `ALLOWED_GROUPS` 留空且未显式设置 `ALLOW_ALL_GROUPS=1` 时默认拒绝所有群聊；支持 `BLOCKED_OPENIDS` 与按 `(频道, 发送者)` 入站限流（默认 15s 冷却 / 20 次/小时，管理员豁免；对直接 `@`/私聊触发消息在下载附件与写入历史之前生效，未 `@` 群附件下载另受轻量每分钟频控保护）。
   - **`OWNER_OPENIDS` 仅直接比对原始 QQ 事件 ID**，永不信任可合并的 `person.identities`；管理员身份禁止参与 `/link` 合并；新增 `/myid` 便于首次部署获取本人原始 ID。
   - `/link` 改为**私聊生成 → 群聊消费**单向流程（群聊禁止明文发出绑定码），升级为 8 位 40-bit 高熵字符码（90 秒有效、用完即废、按发送者每小时限 5 次失败、误输格式亦被命令层拦截不落入 LLM/历史）；若在群内误未 `@机器人` 发出或被限流，码将自动作废并向创建者私聊告警，绑定成功后亦向创建者私聊发确认。
-  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、`permissions.allow` **无条件严格白名单仅放行已注册的 16 个 `mcp(qqbot/<tool>)`**、强制校验 `BOT_DATA_DIR`/`ENV_FILE`/`antigravity-oauth-token`/`AGY_CLI_HOME` 及 `~/.gemini/config`/`~/.ssh`/`~/.bashrc`/`~/.bash_profile`/`~/.bash_login`/`~/.profile`/`~/.zshrc`/`~/.config`/`~/.local` 的 `permissions.deny` 覆盖；缺失任一已注册 MCP 工具、Linux `read_file(/proc)` 或回环/元数据 `read_url(...)` 规则时显式打印 `[SANDBOX AUDIT WARN]` 告警），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
+  - 启动时默认运行 Fail-Closed 预检（支持独立控制 `SANDBOX_PREFLIGHT_USERNS` 与 `SANDBOX_PREFLIGHT_SETTINGS`）：验证 Linux 非特权 user namespace 可用性与 `settings.json`（强制 `enableTerminalSandbox=true`、`toolPermission` 严格白名单 `proceed-in-sandbox|request-review|strict`、`permissions.allow` **无条件严格白名单仅放行已注册的 16 个 `mcp(qqbot/<tool>)`**、强制校验 `BOT_DATA_DIR`/`ENV_FILE`/`antigravity-oauth-token`/`AGY_CLI_HOME` 及 `~/.gemini/config`/`~/.ssh`/`~/.bashrc`/`~/.bash_profile`/`~/.bash_login`/`~/.profile`/`~/.zshrc`/`~/.config`/`~/.local` 的 `permissions.deny` 覆盖；缺失任一已注册 MCP 工具、误配会破坏 Linux `sbox` 的 `read_file(/proc)` 或缺失回环/元数据 `read_url(...)` 规则时显式打印 `[SANDBOX AUDIT WARN]` 告警），并校验 `AGY_MODE` / `AGY_EFFORT` 白名单；子进程环境变量采用**最小白名单**且强制合并回环地址进 `NO_PROXY`/`no_proxy`，并支持 systemd `LoadCredential=` 零环境变量传递密钥。
 
 ## 安全边界说明（重要）
 
@@ -126,7 +126,7 @@ cp config/system-prompt.example.txt data/system-prompt.txt
 1. 参考 [config/agy-settings.example.json](config/agy-settings.example.json) 配置 `~/.gemini/antigravity-cli/settings.json`：
    - 保持 `enableTerminalSandbox: true`、`toolPermission: "proceed-in-sandbox"`；
    - `permissions.allow` 无条件严格白名单，仅允许精确列出的 16 个 `mcp(qqbot/<tool>)`（缺失任一工具会打印 `[SANDBOX AUDIT WARN]` 告警，避免无头模式下工具静默因确认失败）；
-   - 将示例中的 `permissions.deny` 替换为本机真实绝对路径（或 `~/` 路径），强制覆盖 `.env`、`BOT_DATA_DIR`、`antigravity-oauth-token`、`~/.gemini/antigravity-cli`、`~/.gemini/config`、`~/.ssh`、`~/.bashrc`、`~/.bash_profile`、`~/.bash_login`、`~/.profile`、`~/.zshrc`、`~/.config`、`~/.local`，并保留 `/proc`（Linux）及回环/元数据 `read_url(...)` 拒止规则（缺失时触发告警）。
+   - 将示例中的 `permissions.deny` 替换为本机真实绝对路径（或 `~/` 路径），强制覆盖 `.env`、`BOT_DATA_DIR`、`antigravity-oauth-token`、`~/.gemini/antigravity-cli`、`~/.gemini/config`、`~/.ssh`、`~/.bashrc`、`~/.bash_profile`、`~/.bash_login`、`~/.profile`、`~/.zshrc`、`~/.config`、`~/.local`，并保留回环/元数据 `read_url(...)` 拒止规则（缺失时触发告警）。**切勿在 Linux 上添加 `read_file(/proc)`**，否则 `agy --sandbox` 的 `sbox` 会遮蔽沙箱内 `/proc` 导致 `exec /proc/self/exe: no such file or directory`；如需防止读 `/proc/<pid>/environ`，请改用 systemd `LoadCredential=` 配合 `read_file(/run/credentials)`。
 2. 先生成或设置 `MCP_AUTH_TOKEN`（首次启动会自动生成 `0600` 的 `data/mcp-auth.token`），再以实际运行用户注册带 Bearer 头的本地 MCP 服务：
    ```bash
    # agy 1.5.x 要求 --type 与 --header 位于 <name> 之前，脚本已按正确顺序封装

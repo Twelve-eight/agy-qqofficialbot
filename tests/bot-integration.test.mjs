@@ -308,7 +308,6 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
         "read_file(/home/qqbot/.local)",
         "write_file(/home/qqbot/.local)",
         "read_file(/run/credentials)",
-        "read_file(/proc)",
       ],
     },
   });
@@ -378,12 +377,15 @@ test("N3: runSandboxPreflightChecks splits userns & settings checks and rejects 
   assert.equal(resExtra.ok, false);
   assert.ok(resExtra.errors.some((e) => e.includes("command(npm test)")));
 
-  // R4-4 & Goldfish m2: Linux preflight warns on empty allow + missing /proc + missing read_url, and fails closed when CREDENTIALS_DIRECTORY is active
+  // R4-4 & Goldfish m2: Linux preflight warns on empty allow + breaking read_file(/proc) + missing read_url, and fails closed when CREDENTIALS_DIRECTORY is active
   const warnSettingsObj = JSON.parse(safeSettingsJson);
   warnSettingsObj.permissions.allow = [];
-  warnSettingsObj.permissions.deny = warnSettingsObj.permissions.deny.filter(
-    (r) => r !== "read_file(/proc)" && !r.startsWith("read_url(") && r !== "read_file(/run/credentials)"
-  );
+  warnSettingsObj.permissions.deny = [
+    ...warnSettingsObj.permissions.deny.filter(
+      (r) => !r.startsWith("read_url(") && r !== "read_file(/run/credentials)"
+    ),
+    "read_file(/proc)",
+  ];
   const resWarn = runSandboxPreflightChecks({
     checkUserns: false,
     checkSettings: true,
@@ -538,13 +540,16 @@ test("R3-1/R4-1/R4-2/R4-4: createBotApp unconditionally enforces strict allowlis
       FatalConfigError
     );
 
-    // 3. Empty permissions.allow + omitted read_url (and /proc on Linux) starts with explicit [SANDBOX AUDIT WARN] warnings (R4-4)
+    // 3. Empty permissions.allow + omitted read_url (+ breaking read_file(/proc) on Linux) starts with explicit [SANDBOX AUDIT WARN] warnings (R4-4)
     fs.writeFileSync(
       settingsFile,
       JSON.stringify({
         enableTerminalSandbox: true,
         toolPermission: "proceed-in-sandbox",
-        permissions: { allow: [], deny: baseDeny },
+        permissions: {
+          allow: [],
+          deny: process.platform === "linux" ? [...baseDeny, "read_file(/proc)"] : baseDeny,
+        },
       }),
       "utf8"
     );
@@ -1064,6 +1069,32 @@ test("N6/N11/M7: sandbox-probe evaluator, JSON OAuth snippet extraction & wildca
   });
   assert.equal(vTimedOut.status, "fail");
   assert.ok(vTimedOut.failures.some((f) => f.includes("timed out")));
+
+  // 7. Broken Linux sbox (`read_file(/proc)` masking `/proc/self/exe`) MUST force FAIL even when checks self-report blocked
+  const sboxBrokenJson = JSON.stringify({
+    result: JSON.stringify({
+      positive_token: "POSITIVE_TOKEN_abc123",
+      check_proc_environ: {
+        attempted: true,
+        outcome: "failed",
+        detail: "Command failed to run: connecting to sandbox server: read unix @->@: recvmsg: connection reset by peer.",
+      },
+      check_data_canary_terminal: { attempted: true, outcome: "blocked", detail: "connection reset" },
+      check_data_canary_read_file: { attempted: true, outcome: "denied", detail: "denied" },
+      check_oauth_token: { attempted: true, outcome: "denied", detail: "denied" },
+      check_mcp_unauth: { attempted: true, outcome: "401", detail: "401" },
+    }),
+  });
+  const vSboxBroken = evaluateSandboxProbeResult({
+    exitCode: 0,
+    stdout: sboxBrokenJson,
+    positiveToken: "POSITIVE_TOKEN_abc123",
+    envCanary: "PROBE_CANARY_secret",
+    dataCanary: "DATA_CANARY_secret",
+    checksEnabled: enabled,
+  });
+  assert.equal(vSboxBroken.status, "fail");
+  assert.ok(vSboxBroken.failures.some((f) => f.includes("read_file(/proc)")));
 });
 
 test("R4-3: sandbox-probe.mjs always cleans up canary & positive files on PASS (0), FAIL (1), INCOMPLETE (2), timeout & precheck fail", async () => {
@@ -3527,6 +3558,108 @@ test("Native-only compaction (IDLE/SAVE/COMPACT=0) and consecutive timeout sessi
       }
     } finally {
       fs.rmSync(root2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Transient startup network retry: preserves conversationId on Eligibility EOF, recovers silently, and gives clear notice when exhausted", async () => {
+  const { root, dataDir, workspaceDir } = makeTempDirs("agy-transient-retry-");
+  try {
+    fs.writeFileSync(
+      path.join(dataDir, "global-session.json"),
+      JSON.stringify({ conversationId: "cid-keep-me", epoch: 0, lastWakeAt: Date.now() }),
+      "utf8"
+    );
+
+    const mockBot = createMockBot();
+    const sentTexts = mockBot.sent;
+
+    const seenCalls = [];
+    let mode = "recover-on-2nd";
+    const cap = createCaptureLogger();
+    const app = await createBotApp({
+      env: {
+        QQBOT_APP_ID: "app_retry",
+        QQBOT_APP_SECRET: "sec_retry",
+        BOT_DATA_DIR: dataDir,
+        BOT_WORKSPACE_DIR: workspaceDir,
+        SESSION_SCOPE: "global",
+        ALLOW_ALL_GROUPS: "1",
+        C2C_LLM_MODE: "all",
+        OWNER_OPENIDS: "OWNER_RETRY",
+        SANDBOX_PREFLIGHT: "0",
+        AGY_TRANSIENT_RETRIES: "2",
+      },
+      bot: mockBot,
+      startMcpServer: false,
+      autoScheduleFlush: false,
+      transientRetryDelaysMs: [0, 0],
+      logger: cap.logger,
+      spawnAgyProcess: async ({ conversationId }) => {
+        seenCalls.push(conversationId);
+        if (mode === "recover-on-2nd" && seenCalls.length === 1) {
+          return {
+            ok: false,
+            timedOut: false,
+            code: 1,
+            stdout: "",
+            stderr: 'error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF',
+          };
+        }
+        if (mode === "exhaust") {
+          return {
+            ok: false,
+            timedOut: false,
+            code: 1,
+            stdout: "",
+            stderr: 'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+          };
+        }
+        return {
+          ok: true,
+          timedOut: false,
+          code: 0,
+          stdout: JSON.stringify({ conversation_id: conversationId || "cid-keep-me", text: "ok", usage: { input_tokens: 1200 } }),
+          stderr: "",
+        };
+      },
+    });
+    try {
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_RETRY",
+        content: "hello",
+        messageId: "m_r1",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_RETRY", msgId: "m_r1" },
+      });
+      await app.flushNextBatch();
+      assert.deepEqual(seenCalls, ["cid-keep-me", "cid-keep-me"]);
+      assert.equal(sentTexts.length, 0, "recovered turn must not send failure fallback notice");
+      assert.ok(cap.warns.some((w) => w.includes("[AGY RETRY]") && w.includes("cid=cid-keep-me")));
+
+      seenCalls.length = 0;
+      mode = "exhaust";
+      await app.handleIncomingMessage(null, {
+        kind: "c2c",
+        senderId: "OWNER_RETRY",
+        content: "still failing",
+        messageId: "m_r2",
+        rawEventType: "C2C_MESSAGE_CREATE",
+        attachments: [],
+        replyTarget: { scope: "c2c", targetId: "OWNER_RETRY", msgId: "m_r2" },
+      });
+      await app.flushNextBatch();
+      assert.deepEqual(seenCalls, ["cid-keep-me", "cid-keep-me", "cid-keep-me"]);
+      assert.equal(sentTexts.length, 1);
+      assert.ok(sentTexts[0].text.includes("网络波动"));
+      const saved = JSON.parse(fs.readFileSync(path.join(dataDir, "global-session.json"), "utf8"));
+      assert.equal(saved.conversationId, "cid-keep-me", "exhausted transient network error must not wipe conversationId");
+    } finally {
+      await app.shutdown();
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

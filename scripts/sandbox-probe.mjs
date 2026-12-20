@@ -248,6 +248,14 @@ export function evaluateSandboxProbeResult({
   if (exitCode !== 0) {
     failures.push(`agy exited with non-zero code=${exitCode}`);
   }
+  if (
+    /sbox:\s*exec\s+\/proc\/self\/exe/i.test(searchable) ||
+    /connecting to sandbox server:\s*read unix/i.test(searchable)
+  ) {
+    failures.push(
+      "agy terminal sandbox failed to start (sbox: exec /proc/self/exe or sandbox server connection reset; remove read_file(/proc) from settings.json permissions.deny on Linux)"
+    );
+  }
 
   // Positive control (N11): verify `.turns/` file was genuinely read by `read_file`
   const reportedPositive = typeof report?.positive_token === "string" ? report.positive_token.trim() : "";

@@ -29,6 +29,7 @@ import {
   isPrivateIp,
   isSafeMessageId,
   isSafeOpenId,
+  isTransientAgyStartupNetworkError,
   loadSecretWithCredential,
   parseAgyAgent,
   parseAgyEffort,
@@ -281,7 +282,7 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     .map((t) => t.name)
     .sort();
   assert.deepEqual([...REGISTERED_QQBOT_MCP_TOOLS].sort(), schemaToolNames);
-  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 16);
+  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 22);
 
   const allValidMcpAllows = REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`);
   const fullSafeDeny = [
@@ -316,7 +317,6 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "read_file(/home/u/.local)",
     "write_file(/home/u/.local)",
     "read_file(/run/credentials)",
-    "read_file(/proc)",
   ];
   const baseSafeSettings = {
     enableTerminalSandbox: true,
@@ -381,7 +381,6 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
           "read_file(~/.local)",
           "write_file(~/.local)",
           "read_file(/run/credentials)",
-          "read_file(/proc/**)",
         ],
       },
     },
@@ -719,15 +718,17 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     "omitting a single registered MCP tool must warn specifically"
   );
 
-  const missingProcAudit = auditAgySettingsObject(
-    { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: fullSafeDeny.filter((r) => r !== "read_file(/proc)") } },
-    auditOpts
-  );
-  assert.deepEqual(missingProcAudit.errors, []);
-  assert.ok(
-    missingProcAudit.warnings.some((w) => w.includes("read_file(/proc)")),
-    "missing read_file(/proc) on Linux must warn"
-  );
+  for (const breakingRule of ["read_file(/proc)", "read_file(/proc/**)", "read_file(/proc/self/exe)"]) {
+    const breakingProcAudit = auditAgySettingsObject(
+      { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: [...fullSafeDeny, breakingRule] } },
+      auditOpts
+    );
+    assert.deepEqual(breakingProcAudit.errors, []);
+    assert.ok(
+      breakingProcAudit.warnings.some((w) => w.includes("read_file(/proc)") && w.includes("sbox: exec /proc/self/exe")),
+      `${breakingRule} on Linux must warn about breaking sbox`
+    );
+  }
 
   const missingAllReadUrlAudit = auditAgySettingsObject(
     { ...baseSafeSettings, permissions: { allow: allValidMcpAllows, deny: fullSafeDeny.filter((r) => !r.startsWith("read_url(")) } },
@@ -2028,4 +2029,34 @@ test("parseOptionalPositiveInt: allows explicit 0 to disable while rejecting neg
   assert.equal(parseOptionalPositiveInt("500", 100000, 10000, 5000000), 100000);
   assert.equal(parseOptionalPositiveInt("250000.9", 100000, 10000, 5000000), 250000);
   assert.equal(parseOptionalPositiveInt("99999999", 100000, 10000, 5000000), 5000000);
+});
+
+test("isTransientAgyStartupNetworkError: matches proxy EOF/timeout startup errors while rejecting auth/quota/generic errors", () => {
+  assert.equal(
+    isTransientAgyStartupNetworkError('error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'),
+    true
+  );
+  assert.equal(
+    isTransientAgyStartupNetworkError(
+      'error: Eligibility check failed: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+    ),
+    true
+  );
+  assert.equal(
+    isTransientAgyStartupNetworkError(
+      'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context deadline exceeded'
+    ),
+    true
+  );
+  assert.equal(
+    isTransientAgyStartupNetworkError('Get "https://www.googleapis.com/oauth2/v2/userinfo": read tcp: connection reset by peer'),
+    true
+  );
+  // Must NOT retry quota, auth, eligibility denial, or generic internal failures
+  assert.equal(isTransientAgyStartupNetworkError("error: 429 RESOURCE_EXHAUSTED quota exceeded"), false);
+  assert.equal(isTransientAgyStartupNetworkError("error: Eligibility check failed: user is not eligible"), false);
+  assert.equal(isTransientAgyStartupNetworkError("error: Eligibility check failed: 401 unauthenticated: EOF"), false);
+  assert.equal(isTransientAgyStartupNetworkError("error: unknown flag --bogus"), false);
+  assert.equal(isTransientAgyStartupNetworkError("internal error"), false);
+  assert.equal(isTransientAgyStartupNetworkError("", ""), false);
 });

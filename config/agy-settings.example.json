@@ -12,6 +12,12 @@
       "mcp(qqbot/qq_get_recent_messages)",
       "mcp(qqbot/qq_send_typing)",
       "mcp(qqbot/qq_send_wakeup)",
+      "mcp(qqbot/qq_send_proactive)",
+      "mcp(qqbot/qq_list_known_chats)",
+      "mcp(qqbot/qq_schedule_create)",
+      "mcp(qqbot/qq_schedule_list)",
+      "mcp(qqbot/qq_schedule_update)",
+      "mcp(qqbot/qq_schedule_delete)",
       "mcp(qqbot/mw)",
       "mcp(qqbot/qq_save_sticker)",
       "mcp(qqbot/qq_list_stickers)",
@@ -53,8 +59,7 @@
       "read_file(/home/qqbot/.config)",
       "write_file(/home/qqbot/.config)",
       "read_file(/home/qqbot/.local)",
-      "write_file(/home/qqbot/.local)",
-      "read_file(/proc)"
+      "write_file(/home/qqbot/.local)"
     ]
   },
   "toolPermission": "proceed-in-sandbox",

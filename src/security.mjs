@@ -1665,6 +1665,12 @@ export const REGISTERED_QQBOT_MCP_TOOLS = Object.freeze([
   "qq_get_recent_messages",
   "qq_send_typing",
   "qq_send_wakeup",
+  "qq_send_proactive",
+  "qq_list_known_chats",
+  "qq_schedule_create",
+  "qq_schedule_list",
+  "qq_schedule_update",
+  "qq_schedule_delete",
   "qq_save_sticker",
   "qq_list_stickers",
   "mw",
@@ -1733,8 +1739,8 @@ function normalizeReadUrlDenyTarget(rawArg) {
  * `mcp(qqbot/<registered_tool>)` string entries (no escape hatch). Rejects non-string or
  * non-array permission structures, `..` traversal in deny paths, POSIX backslashes, and
  * non-covering file/shallow globs. Emits warnings if any registered `qqbot` tool is missing
- * from `permissions.allow`, if Linux `read_file(/proc)` is absent, or if recommended
- * loopback/cloud-metadata `read_url(...)` deny rules are omitted.
+ * from `permissions.allow`, if Linux `read_file(/proc)` (which breaks `sbox: exec /proc/self/exe`) is
+ * present, or if recommended loopback/cloud-metadata `read_url(...)` deny rules are omitted.
  */
 export function auditAgySettingsObject(
   settings,
@@ -1940,9 +1946,13 @@ export function auditAgySettingsObject(
       );
     }
   }
-  if (platform === "linux" && !hasActionCovering("read_file", "/proc", "dir")) {
+  const hasBreakingProcDeny = parsedDenyFileRules.read_file.some((entry) => {
+    if (!entry || !entry.path) return false;
+    return entry.path === "/proc" || entry.path === "/proc/self" || entry.path === "/proc/self/exe";
+  });
+  if (platform === "linux" && hasBreakingProcDeny) {
     warnings.push(
-      "agy settings.json permissions.deny should include read_file(/proc) on Linux to prevent reading /proc/<pid>/environ."
+      "agy settings.json permissions.deny blocks /proc (e.g. read_file(/proc)), which masks /proc inside Linux `agy --sandbox` (`sbox: exec /proc/self/exe: no such file or directory`) and breaks terminal commands; remove it and use systemd LoadCredential= (with read_file(/run/credentials)) to keep secrets out of /proc/<pid>/environ."
     );
   }
   if (!denyAllReadUrls) {
@@ -1991,4 +2001,30 @@ export function checkLinuxUsernsPreflight({ platform = process.platform, maxUser
     errors.push("Unable to verify Linux user namespaces (both /proc/sys/user/max_user_namespaces and `unshare` were unavailable); failing closed.");
   }
   return { ok: errors.length === 0, warnings, errors };
+}
+
+const NON_TRANSIENT_AGY_ERROR_RE =
+  /\b(?:429|401|403)\b|RESOURCE_EXHAUSTED|quota|rate limit|sign in|login|unauthenticated|invalid_grant|not eligible|ineligible|permission denied|unknown flag|invalid argument/i;
+
+const TRANSIENT_AGY_TRANSPORT_RE =
+  /\bEOF\b|unexpected EOF|connection reset by peer|broken pipe|i\/o timeout|context deadline exceeded|TLS handshake timeout|proxyconnect|connection refused|server closed idle connection|SSL_ERROR_SYSCALL|temporary failure in name resolution|no such host|dial tcp|ECONNRESET|ETIMEDOUT/i;
+
+/**
+ * Detect transient proxy/network startup errors in `agy` CLI output (e.g.
+ * `Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF`
+ * or `Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF`)
+ * that are safe to retry in-place while preserving `conversationId` when no QQ output
+ * has been emitted yet. Always returns `false` on quota/auth/config failures.
+ */
+export function isTransientAgyStartupNetworkError(stderr = "", stdout = "") {
+  const combined = `${stderr || ""}\n${stdout || ""}`;
+  if (!combined.trim()) return false;
+  if (NON_TRANSIENT_AGY_ERROR_RE.test(combined)) return false;
+  if (/Eligibility check failed:/i.test(combined) && TRANSIENT_AGY_TRANSPORT_RE.test(combined)) {
+    return true;
+  }
+  if (/(?:Get|Post)\s+"https:\/\/[^"]+":\s*[^\r\n]*/i.test(combined) && TRANSIENT_AGY_TRANSPORT_RE.test(combined)) {
+    return true;
+  }
+  return false;
 }

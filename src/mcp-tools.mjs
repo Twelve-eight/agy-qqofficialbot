@@ -1,6 +1,7 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { formatCardHistoryNote, formatCardText } from "./plugins/sts-meme/responder.mjs";
+import { normalizeTargetSpecs, SCHEDULE_TARGET_ALIASES } from "./scheduler.mjs";
 import {
   buildSafeInlineKeyboard,
   chunkTextSafe,
@@ -24,6 +25,7 @@ export function buildMcpToolsSchema({
   allowedImageSizes,
   sessionScope,
   allowBrainImages = false,
+  minIntervalSec = 60,
 }) {
   const memDesc =
     sessionScope === "channel"
@@ -209,6 +211,120 @@ export function buildMcpToolsSchema({
       },
     },
     {
+      name: "qq_send_proactive",
+      description:
+        "Send an immediate proactive text message (without msg_id) to one or more known QQ groups or C2C chats. Disabled by default (requires ALLOW_PROACTIVE_SEND=1, verified OWNER or authorized scheduled turn, and daily proactive caps).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          chats: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              'Target channel keys ("group:<openid>", "c2c:<openid>") or aliases ("all_known_groups", "all_known_c2c", "all_known_chats"). Defaults to current channel when omitted.',
+          },
+          text: { type: "string", description: "Proactive message text to send." },
+        },
+        required: ["turn_id", "text"],
+      },
+    },
+    {
+      name: "qq_list_known_chats",
+      description:
+        "List known allowed QQ group and C2C channel keys (group:<openid>, c2c:<openid>) available for proactive sends or scheduled tasks. Restricted to verified OWNER or authorized scheduled turns.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+        },
+        required: ["turn_id"],
+      },
+    },
+    {
+      name: "qq_schedule_create",
+      description:
+        'Create a persistent scheduled task stored outside the workspace. Supports kind="text" (0-token proactive text push) and kind="agent" (autonomous self-wakeup LLM turn that can think, search, send proactive messages, and schedule follow-ups). Requires ALLOW_SCHEDULES=1 and verified OWNER or authorized scheduled turn.',
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          kind: {
+            type: "string",
+            enum: ["text", "agent"],
+            description: '"text" for 0-token direct proactive send; "agent" for autonomous LLM self-wakeup.',
+          },
+          schedule_type: {
+            type: "string",
+            enum: ["daily", "cron", "once", "interval"],
+            description: "Recurrence type: daily (HH:MM), cron (5-field), once (at or in_seconds), or interval (interval_sec).",
+          },
+          time: { type: "string", description: 'Required for schedule_type="daily", e.g. "04:44".' },
+          cron: { type: "string", description: 'Required for schedule_type="cron", 5-field "min hour dom mon dow".' },
+          at: { type: "string", description: 'For schedule_type="once": "YYYY-MM-DD HH:MM" (local timezone) or ISO-8601 with offset.' },
+          in_seconds: { type: "integer", description: 'For schedule_type="once": delay in seconds from now (>=10).', minimum: 10 },
+          interval_sec: { type: "integer", description: `For schedule_type="interval": repeat period in seconds (>=${minIntervalSec}).`, minimum: minIntervalSec },
+          chats: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              'Target channel keys ("group:<openid>", "c2c:<openid>") or aliases ("all_known_groups", "all_known_c2c", "all_known_chats"). Defaults to current channel.',
+          },
+          text: { type: "string", description: 'Required when kind="text": exact text to send proactively.' },
+          prompt: { type: "string", description: 'Required when kind="agent": instruction prompt delivered when the bot wakes itself up.' },
+          label: { type: "string", description: "Optional short label for listing/management." },
+          enabled: { type: "boolean", description: "Optional enabled state (default true)." },
+        },
+        required: ["turn_id", "kind", "schedule_type"],
+      },
+    },
+    {
+      name: "qq_schedule_list",
+      description: "List persistent scheduled tasks (id, kind, schedule, targets, next_run_at, status). Requires ALLOW_SCHEDULES=1 and verified OWNER or authorized scheduled turn.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+        },
+        required: ["turn_id"],
+      },
+    },
+    {
+      name: "qq_schedule_update",
+      description: "Pause/resume or edit an existing scheduled task by id. Requires ALLOW_SCHEDULES=1 and verified OWNER or authorized scheduled turn.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          id: { type: "string", description: "Schedule ID (e.g. sch_1a2b3c4d)." },
+          enabled: { type: "boolean", description: "Set true to resume or false to pause." },
+          label: { type: "string" },
+          schedule_type: { type: "string", enum: ["daily", "cron", "once", "interval"] },
+          time: { type: "string" },
+          cron: { type: "string" },
+          at: { type: "string" },
+          in_seconds: { type: "integer", minimum: 10 },
+          interval_sec: { type: "integer", minimum: minIntervalSec },
+          chats: { type: "array", items: { type: "string" } },
+          text: { type: "string" },
+          prompt: { type: "string" },
+        },
+        required: ["turn_id", "id"],
+      },
+    },
+    {
+      name: "qq_schedule_delete",
+      description: "Delete a persistent scheduled task by id. Requires ALLOW_SCHEDULES=1 and verified OWNER or authorized scheduled turn.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          id: { type: "string", description: "Schedule ID to delete." },
+        },
+        required: ["turn_id", "id"],
+      },
+    },
+    {
       name: "qq_save_sticker",
       description:
         `Save a compliant meme/sticker image from ${inboxDir} into the persistent sticker vault (${stickersDir}) with a label and tags. Requires active turn_id.`,
@@ -345,8 +461,17 @@ export function createMcpToolDispatcher({
   sanitizeText = false,
   markdownSupport = false,
   allowC2cWakeup = false,
+  allowProactiveSend = false,
+  allowSchedules = false,
+  sessionScope = "channel",
+  scheduleMaxSelfChainDepth = 8,
   blockedOpenIds = new Set(),
   checkAndRecordDailyWakeup = () => ({ allowed: true }),
+  checkAndRecordDailyProactive = () => ({ allowed: true, rollback() {} }),
+  listKnownChats = () => ({ groups: [], c2c: [], all: [] }),
+  resolveTargetChats = () => [],
+  sendProactiveTextToChat = null,
+  scheduleStore = null,
   maxSendsPerTurn = 5,
   maxImageGenPerTurn = 1,
   validateImageGenArgs = null,
@@ -416,6 +541,38 @@ export function createMcpToolDispatcher({
     const cleaned = sanitizeText ? sanitizeQqPlainText(trimmed, { preserveMarkdown }).trim() : trimmed;
     if (!cleaned) return "";
     return limit > 0 ? chunkTextSafe(cleaned, limit)[0] || "" : cleaned;
+  }
+
+  function reserveProactiveQuotaIfNeeded(chatKey, ch, turn, target) {
+    const isProactive = Boolean(ch?.isProactive || (turn?.isScheduled && !target?.msgId && !target?.eventId));
+    if (!isProactive) return { isProactive: false, rollback() {} };
+    if (!allowProactiveSend) {
+      const msg = "Proactive sending is disabled (set ALLOW_PROACTIVE_SEND=1 to enable)";
+      if (Array.isArray(turn?.sendErrors)) turn.sendErrors.push(msg);
+      throw new Error(msg);
+    }
+    const quota = checkAndRecordDailyProactive(chatKey);
+    if (!quota.allowed) {
+      const msg = quota.reason || "Daily proactive send limit reached";
+      if (Array.isArray(turn?.sendErrors)) turn.sendErrors.push(msg);
+      throw new Error(msg);
+    }
+    return { isProactive: true, rollback: quota.rollback || (() => {}) };
+  }
+
+  function assertScheduledTargetsWithinScope(turn, specs) {
+    if (turn.hasOwner) return;
+    const allowedSet = turn.scheduledAllowedTargets instanceof Set ? turn.scheduledAllowedTargets : new Set();
+    const parentSpecs = new Set(Array.isArray(turn.scheduledTargetSpecs) ? turn.scheduledTargetSpecs : []);
+    for (const s of specs) {
+      if (SCHEDULE_TARGET_ALIASES.includes(s)) {
+        if (!parentSpecs.has(s) && !parentSpecs.has("all_known_chats")) {
+          throw new Error(`Scheduled self-management cannot expand target scope to alias "${s}"`);
+        }
+      } else if (!allowedSet.has(s)) {
+        throw new Error(`Scheduled self-management cannot target channel "${s}" outside parent job scope`);
+      }
+    }
   }
 
   return async function handleMcpToolCall(name, args = {}) {
@@ -495,8 +652,300 @@ export function createMcpToolDispatcher({
       };
     }
 
+    if (name === "qq_list_known_chats") {
+      if (!turn.hasOwner && !turn.isScheduled) {
+        throw new Error("qq_list_known_chats is restricted to verified OWNER or authorized scheduled turns");
+      }
+      const known = listKnownChats();
+      if (!turn.hasOwner && turn.isScheduled) {
+        const allowed = turn.scheduledAllowedTargets instanceof Set ? turn.scheduledAllowedTargets : new Set();
+        const groups = known.groups.filter((k) => allowed.has(k));
+        const c2c = known.c2c.filter((k) => allowed.has(k));
+        return { ok: true, groups, c2c, all: [...groups, ...c2c] };
+      }
+      return { ok: true, ...known };
+    }
+
+    if (
+      name === "qq_schedule_list" ||
+      name === "qq_schedule_create" ||
+      name === "qq_schedule_update" ||
+      name === "qq_schedule_delete"
+    ) {
+      if (!allowSchedules || !scheduleStore) {
+        throw new Error("Scheduled tasks are disabled (set ALLOW_SCHEDULES=1 to enable)");
+      }
+      if (!turn.hasOwner && !turn.isScheduled) {
+        throw new Error(`${name} is restricted to verified OWNER or authorized scheduled turns`);
+      }
+      if (name === "qq_schedule_list") {
+        const allJobs = await scheduleStore.list();
+        const visible = turn.hasOwner
+          ? allJobs
+          : allJobs.filter((j) => {
+              if (j.id === turn.scheduledJobId) return true;
+              try {
+                assertScheduledTargetsWithinScope(turn, j.chats);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+        return {
+          ok: true,
+          timezone: scheduleStore.timeZone || "local",
+          count: visible.length,
+          jobs: visible,
+        };
+      }
+      if (name === "qq_schedule_create") {
+        if (args.enabled !== undefined && typeof args.enabled !== "boolean") {
+          throw new Error("enabled must be a boolean");
+        }
+        const normKind = String(args.kind || "text").trim().toLowerCase();
+        const normType = String(args.schedule_type || "").trim().toLowerCase();
+        const nextDepth = turn.hasOwner ? 0 : (Number(turn.scheduledChainDepth) || 0) + 1;
+        if (!turn.hasOwner) {
+          if (nextDepth > scheduleMaxSelfChainDepth) {
+            throw new Error(`Scheduled self-chaining depth limit (${scheduleMaxSelfChainDepth}) reached`);
+          }
+          if (normType !== "once") {
+            throw new Error('Scheduled turns may only self-schedule one-shot jobs (schedule_type="once")');
+          }
+          turn.scheduledCreatesCount = Number(turn.scheduledCreatesCount || 0);
+          if (turn.scheduledCreatesCount >= 2) {
+            throw new Error("Per-turn scheduled job creation limit (2) reached for autonomous turns");
+          }
+        }
+        const targetSpecs = normalizeTargetSpecs(args.chats, turn.defaultChatKey);
+        assertScheduledTargetsWithinScope(turn, targetSpecs);
+        if (
+          sessionScope === "channel" &&
+          normKind === "agent" &&
+          (targetSpecs.length > 1 || targetSpecs.some((s) => SCHEDULE_TARGET_ALIASES.includes(s)))
+        ) {
+          throw new Error(
+            'Under SESSION_SCOPE="channel", kind="agent" schedules must target a single explicit channel (multi-channel agent schedules require SESSION_SCOPE="global")'
+          );
+        }
+        const resolvedCheck = resolveTargetChats(targetSpecs);
+        if (resolvedCheck.length === 0) {
+          throw new Error("No allowed known target chats matched the requested chats specification");
+        }
+        const created = await scheduleStore.create({
+          kind: args.kind,
+          label: args.label,
+          schedule_type: args.schedule_type,
+          time: args.time,
+          cron: args.cron,
+          at: args.at,
+          in_seconds: args.in_seconds,
+          interval_sec: args.interval_sec,
+          chats: targetSpecs,
+          defaultChatKey: turn.defaultChatKey,
+          text: args.text,
+          prompt: args.prompt,
+          enabled: args.enabled,
+          createdBy: turn.hasOwner ? "owner" : `self:${turn.scheduledJobId || "sched"}`,
+          chainDepth: nextDepth,
+        });
+        if (!turn.hasOwner) {
+          turn.scheduledCreatesCount = (Number(turn.scheduledCreatesCount) || 0) + 1;
+        }
+        const out = {
+          ok: true,
+          job: created,
+          resolved_targets: resolvedCheck,
+        };
+        if (!allowProactiveSend) {
+          out.warning = "ALLOW_PROACTIVE_SEND=0: schedule saved, but proactive sends will not deliver until ALLOW_PROACTIVE_SEND=1.";
+        }
+        return out;
+      }
+      if (name === "qq_schedule_update") {
+        if (args.enabled !== undefined && typeof args.enabled !== "boolean") {
+          throw new Error("enabled must be a boolean");
+        }
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        if (!id) throw new Error("Missing required parameter: id");
+        const existing = await scheduleStore.get(id);
+        if (!existing) throw new Error(`Schedule "${id}" not found`);
+        if (!turn.hasOwner) {
+          if (!String(existing.created_by || "").startsWith("self:")) {
+            throw new Error("Scheduled turns cannot modify owner/config-created schedules");
+          }
+          assertScheduledTargetsWithinScope(turn, existing.chats);
+        }
+        const patch = {};
+        if (args.enabled !== undefined) patch.enabled = args.enabled;
+        if (args.label !== undefined) patch.label = args.label;
+        if (args.schedule_type !== undefined) patch.schedule_type = args.schedule_type;
+        if (args.time !== undefined) patch.time = args.time;
+        if (args.cron !== undefined) patch.cron = args.cron;
+        if (args.at !== undefined) patch.at = args.at;
+        if (args.in_seconds !== undefined) patch.in_seconds = args.in_seconds;
+        if (args.interval_sec !== undefined) patch.interval_sec = args.interval_sec;
+        if (args.text !== undefined) patch.text = args.text;
+        if (args.prompt !== undefined) patch.prompt = args.prompt;
+
+        const hasTimingMutation =
+          args.schedule_type !== undefined ||
+          args.time !== undefined ||
+          args.cron !== undefined ||
+          args.at !== undefined ||
+          args.in_seconds !== undefined ||
+          args.interval_sec !== undefined ||
+          patch.enabled === true;
+        if (!turn.hasOwner && hasTimingMutation) {
+          const nextType = String(args.schedule_type || existing.schedule_type || "").trim().toLowerCase();
+          if (nextType !== "once") {
+            throw new Error('Scheduled turns cannot switch jobs to recurring schedules (only schedule_type="once" allowed)');
+          }
+          const nextDepth = (Number(turn.scheduledChainDepth) || 0) + 1;
+          if (nextDepth > scheduleMaxSelfChainDepth) {
+            throw new Error(`Scheduled self-chaining depth limit (${scheduleMaxSelfChainDepth}) reached`);
+          }
+          patch.chainDepth = nextDepth;
+        }
+        if (args.chats !== undefined) {
+          const targetSpecs = normalizeTargetSpecs(args.chats, turn.defaultChatKey);
+          assertScheduledTargetsWithinScope(turn, targetSpecs);
+          if (
+            sessionScope === "channel" &&
+            existing.kind === "agent" &&
+            (targetSpecs.length > 1 || targetSpecs.some((s) => SCHEDULE_TARGET_ALIASES.includes(s)))
+          ) {
+            throw new Error(
+              'Under SESSION_SCOPE="channel", kind="agent" schedules must target a single explicit channel'
+            );
+          }
+          if (resolveTargetChats(targetSpecs).length === 0) {
+            throw new Error("No allowed known target chats matched the updated chats specification");
+          }
+          patch.chats = targetSpecs;
+        }
+        const updated = await scheduleStore.update(id, patch);
+        return { ok: true, job: updated };
+      }
+      if (name === "qq_schedule_delete") {
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        if (!id) throw new Error("Missing required parameter: id");
+        const existing = await scheduleStore.get(id);
+        if (!existing) throw new Error(`Schedule "${id}" not found`);
+        if (!turn.hasOwner) {
+          if (!String(existing.created_by || "").startsWith("self:")) {
+            throw new Error("Scheduled turns cannot delete owner/config-created schedules");
+          }
+          assertScheduledTargetsWithinScope(turn, existing.chats);
+        }
+        return await scheduleStore.remove(id);
+      }
+    }
+
     if (!turn.allowSend) {
       throw new Error("Sending to QQ is disabled during internal background-digest or memory-save turns");
+    }
+
+    if (name === "qq_send_proactive") {
+      if (!allowProactiveSend || typeof sendProactiveTextToChat !== "function") {
+        throw new Error("qq_send_proactive is disabled (set ALLOW_PROACTIVE_SEND=1 to enable)");
+      }
+      if (!turn.hasOwner && !turn.isScheduled) {
+        throw new Error("qq_send_proactive is restricted to verified OWNER or authorized scheduled turns");
+      }
+      const targetSpecs = normalizeTargetSpecs(args.chats, turn.defaultChatKey);
+      assertScheduledTargetsWithinScope(turn, targetSpecs);
+      const targets = resolveTargetChats(targetSpecs);
+      if (targets.length === 0) {
+        throw new Error("No allowed known target chats matched the requested chats specification");
+      }
+      const remainingSlots = Math.max(0, maxSendsPerTurn - Number(turn.sentCount || 0));
+      if (remainingSlots <= 0) {
+        throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
+      }
+      if (!turn.hasOwner && targets.length > remainingSlots) {
+        throw new Error(
+          `Requested ${targets.length} proactive targets exceeds remaining per-turn send limit (${remainingSlots}/${maxSendsPerTurn})`
+        );
+      }
+      const maxOwnerTargetsPerCall = Math.max(maxSendsPerTurn, 20);
+      if (targets.length > maxOwnerTargetsPerCall) {
+        throw new Error(`Too many proactive targets in a single call (${targets.length} > ${maxOwnerTargetsPerCall})`);
+      }
+      const rawText = typeof args.text === "string" ? args.text.trim() : "";
+      if (!rawText) throw new Error("text must be non-empty");
+      // Reserve send slots synchronously before await (fixes Goldfish M2 & R2 M4 chunk amplification)
+      const reservedSlots = turn.hasOwner ? Math.min(targets.length, remainingSlots) : targets.length;
+      turn.sentCount += reservedSlots;
+      const results = [];
+      let sentOk = 0;
+      let totalSentChunks = 0;
+      let remainingChunkBudget = turn.hasOwner ? Number.POSITIVE_INFINITY : remainingSlots;
+      for (const ck of targets) {
+        if (!turn.hasOwner && remainingChunkBudget <= 0) {
+          results.push({ chat: ck, ok: false, error: `Per-turn send limit (${maxSendsPerTurn}) reached` });
+          continue;
+        }
+        const perTargetChunkCap = turn.hasOwner
+          ? maxTextChunks
+          : Math.min(maxTextChunks, remainingChunkBudget);
+        try {
+          const res = await sendProactiveTextToChat(ck, rawText, {
+            sourceLabel: turn.hasOwner ? "mcp:owner" : `mcp:sched:${turn.scheduledJobId || ""}`,
+            recordPrefix: "[proactive]",
+            maxChunks: perTargetChunkCap,
+          });
+          for (const mid of res.message_ids || []) {
+            turn.sentIds.push(`${ck}:${mid}`);
+          }
+          const chunksDelivered = Number(res.sent_chunks || 0);
+          totalSentChunks += chunksDelivered;
+          if (!turn.hasOwner) remainingChunkBudget = Math.max(0, remainingChunkBudget - chunksDelivered);
+          sentOk += 1;
+          results.push({
+            chat: ck,
+            ok: true,
+            message_ids: res.message_ids || [],
+            sent_chunks: chunksDelivered,
+            truncated: Boolean(res.truncated),
+          });
+        } catch (err) {
+          const partialChunks = Number(err?.sentChunks || 0);
+          const partialIds = Array.isArray(err?.messageIds) ? err.messageIds : [];
+          for (const mid of partialIds) {
+            turn.sentIds.push(`${ck}:${mid}`);
+          }
+          if (partialChunks > 0) {
+            totalSentChunks += partialChunks;
+            if (!turn.hasOwner) remainingChunkBudget = Math.max(0, remainingChunkBudget - partialChunks);
+          }
+          const errMsg = err?.message || String(err);
+          if (Array.isArray(turn.sendErrors)) turn.sendErrors.push(`${ck}: ${errMsg}`);
+          results.push({
+            chat: ck,
+            ok: false,
+            partial_chunks: partialChunks,
+            message_ids: partialIds,
+            error: errMsg,
+          });
+        }
+      }
+      // Reconcile reserved slots with actual chunks delivered (fixes Goldfish R2 M4 partial-chunk accounting)
+      turn.sentCount = Math.max(0, turn.sentCount - reservedSlots + totalSentChunks);
+      log(`[MCP] qq_send_proactive targets=${targets.length} sent=${sentOk} chunks=${totalSentChunks} sentCount=${turn.sentCount}`);
+      if (sentOk === 0 && totalSentChunks === 0) {
+        const firstErr = results.find((r) => r.error)?.error || "All proactive send targets failed";
+        throw new Error(`Proactive send failed for all ${targets.length} target(s): ${firstErr}`);
+      }
+      return {
+        ok: sentOk > 0,
+        partial: sentOk < targets.length && totalSentChunks > 0,
+        sent_targets: sentOk,
+        total_targets: targets.length,
+        sent_chunks: totalSentChunks,
+        sent_count: turn.sentCount,
+        results,
+      };
     }
 
     if (name === "qq_send_wakeup") {
@@ -569,6 +1018,9 @@ export function createMcpToolDispatcher({
     const { chatKey, ch } = resolveChannelFromTurn(turn, args.chat, { allowCrossRead: false });
 
     if (name === "qq_send_typing") {
+      if (turn.isScheduled) {
+        return { ok: false, skipped: true, reason: "sendTyping is disabled in proactive scheduled turns" };
+      }
       if (ch.kind === "group") {
         return { ok: false, skipped: true, reason: "sendTyping is only supported in C2C private chats" };
       }
@@ -629,8 +1081,12 @@ export function createMcpToolDispatcher({
         if (turn.sentCount >= maxSendsPerTurn) {
           throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
         }
+        const proactiveQuota = reserveProactiveQuotaIfNeeded(chatKey, ch, turn, ch.replyTarget);
         const rl = checkAndRecordSend(chatKey);
-        if (!rl.allowed) throw new Error(rl.reason);
+        if (!rl.allowed) {
+          proactiveQuota.rollback();
+          throw new Error(rl.reason);
+        }
         turn.sentCount += 1;
         const caption = formatOutboundText(args.caption, maxReplyChars) || undefined;
         let resp;
@@ -642,6 +1098,7 @@ export function createMcpToolDispatcher({
           );
         } catch (err) {
           turn.sentCount = Math.max(0, turn.sentCount - 1);
+          proactiveQuota.rollback();
           throw err;
         }
         const mid = resp?.message?.id || "";
@@ -717,8 +1174,12 @@ export function createMcpToolDispatcher({
         const attachKeyboard = inlineKeyboard && cIdx === chunks.length - 1 ? inlineKeyboard : null;
         // Reserve send slot synchronously BEFORE await (fixes M9 concurrent send race)
         if (turn.sentCount >= maxSendsPerTurn) break;
+        const proactiveQuota = reserveProactiveQuotaIfNeeded(chatKey, ch, turn, target);
         const rl = checkAndRecordSend(chatKey);
-        if (!rl.allowed) throw new Error(rl.reason);
+        if (!rl.allowed) {
+          proactiveQuota.rollback();
+          throw new Error(rl.reason);
+        }
         turn.sentCount += 1;
         let resp;
         let actualSentText = chunk;
@@ -776,6 +1237,7 @@ export function createMcpToolDispatcher({
           }
         } catch (err) {
           turn.sentCount = Math.max(0, turn.sentCount - 1);
+          proactiveQuota.rollback();
           throw err;
         }
         sentChunks += 1;
@@ -865,10 +1327,14 @@ export function createMcpToolDispatcher({
       if (turn.sentCount >= maxSendsPerTurn) {
         throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
       }
-      const rl = checkAndRecordSend(chatKey);
-      if (!rl.allowed) throw new Error(rl.reason);
-      turn.sentCount += 1;
       const target = pickReplyTarget(ch, args.reply_index);
+      const proactiveQuota = reserveProactiveQuotaIfNeeded(chatKey, ch, turn, target);
+      const rl = checkAndRecordSend(chatKey);
+      if (!rl.allowed) {
+        proactiveQuota.rollback();
+        throw new Error(rl.reason);
+      }
+      turn.sentCount += 1;
       const caption = name === "qq_send_voice" ? undefined : formatOutboundText(args.caption, maxReplyChars) || undefined;
       let resp;
       try {
@@ -898,6 +1364,7 @@ export function createMcpToolDispatcher({
         }
       } catch (err) {
         turn.sentCount = Math.max(0, turn.sentCount - 1);
+        proactiveQuota.rollback();
         throw err;
       }
       const mid = resp?.message?.id || "";
@@ -960,8 +1427,12 @@ export function createMcpToolDispatcher({
       if (turn.sentCount >= maxSendsPerTurn) {
         throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
       }
+      const proactiveQuota = reserveProactiveQuotaIfNeeded(chatKey, ch, turn, target);
       const rl = checkAndRecordSend(chatKey);
-      if (!rl.allowed) throw new Error(rl.reason);
+      if (!rl.allowed) {
+        proactiveQuota.rollback();
+        throw new Error(rl.reason);
+      }
       turn.sentCount += 1;
 
       const caption = formatOutboundText(args.caption, maxReplyChars);
@@ -988,6 +1459,7 @@ export function createMcpToolDispatcher({
         }
       } catch (err) {
         turn.sentCount = Math.max(0, turn.sentCount - 1);
+        proactiveQuota.rollback();
         throw err;
       }
 
