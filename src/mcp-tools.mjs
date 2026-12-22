@@ -571,26 +571,32 @@ export function createMcpToolDispatcher({
 
   async function maybeSpillLargeResult(turn, toolName, result) {
     if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-    const rawJson = JSON.stringify(result);
-    if (rawJson.length <= spillInlineMaxChars) return result;
-    if (!turn?.workspaceDir) return result;
+    const hasSpillFull = typeof result.spill_full_content === "string" && result.spill_full_content.length > 0;
+    const fullContentForSpill = hasSpillFull ? result.spill_full_content : "";
+    const cleanResult = hasSpillFull ? { ...result } : result;
+    if (hasSpillFull) delete cleanResult.spill_full_content;
+    const rawJson = JSON.stringify(cleanResult);
+    if (!hasSpillFull && rawJson.length <= spillInlineMaxChars) return cleanResult;
+    if (!turn?.workspaceDir) return cleanResult;
     try {
       const spillDir = path.join(turn.workspaceDir, ".cache", "mcp-spill");
       try {
         const st = await fsp.lstat(spillDir);
-        if (st.isSymbolicLink() || !st.isDirectory()) return result;
+        if (st.isSymbolicLink() || !st.isDirectory()) return cleanResult;
       } catch (err) {
-        if (err?.code !== "ENOENT") return result;
+        if (err?.code !== "ENOENT") return cleanResult;
         await fsp.mkdir(spillDir, { recursive: true, mode: 0o700 });
       }
-      const ext = toolName === "web_fetch" && typeof result.content === "string" ? "txt" : "json";
+      const ext = toolName === "web_fetch" && (hasSpillFull || typeof cleanResult.content === "string") ? "txt" : "json";
       const fileName = `${toolName}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.${ext}`;
       const absPath = path.join(spillDir, fileName);
       const relPath = `.cache/mcp-spill/${fileName}`;
+      const fullText = ext === "txt" ? (hasSpillFull ? fullContentForSpill : cleanResult.content) : "";
       const payload =
         ext === "txt"
-          ? `# tool=${toolName}\n# url=${result.final_url || result.url || ""}\n# status=${result.status ?? ""}\n# total_chars=${result.total_chars ?? result.content.length}\n\n${result.content}`
-          : JSON.stringify(result, null, 2);
+          ? `# tool=${toolName}\n# url=${cleanResult.final_url || cleanResult.url || ""}\n# status=${cleanResult.status ?? ""}\n# total_chars=${cleanResult.total_chars ?? fullText.length}\n# saved_chars=${fullText.length}\n\n${fullText}`
+          : JSON.stringify(cleanResult, null, 2);
+      const totalLines = payload.split("\n").length;
       await fsp.writeFile(absPath, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
       fsp.readdir(spillDir).then(async (names) => {
         if (names.length <= MAX_SPILL_FILES) return;
@@ -602,45 +608,50 @@ export function createMcpToolDispatcher({
 
       if (ext === "txt") {
         const previewBudget = Math.max(1200, spillInlineMaxChars - 900);
+        const savedAll = !hasSpillFull || fullText.length >= Number(cleanResult.total_chars || 0);
         return {
-          ...result,
-          content: result.content.slice(0, previewBudget),
+          ...cleanResult,
+          content: fullText.slice(0, previewBudget),
           spilled: true,
           spill_path: relPath,
-          truncated: true,
-          hint: `Full output (${payload.length} chars) saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect further.`,
+          spill_chars: fullText.length,
+          spill_lines: totalLines,
+          truncated: !savedAll || fullText.length > previewBudget,
+          hint: `Saved ${savedAll ? "full" : "first " + fullText.length + " chars of"} output (${payload.length} chars, ${totalLines} lines) to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) (or ByteOffset) to inspect the rest without truncation.`,
         };
       }
-      if (toolName === "qq_get_recent_messages" && Array.isArray(result.messages)) {
+      if (toolName === "qq_get_recent_messages" && Array.isArray(cleanResult.messages)) {
         const kept = [];
         let used = 500;
-        for (let i = result.messages.length - 1; i >= 0; i--) {
-          const serialized = JSON.stringify(result.messages[i]);
+        for (let i = cleanResult.messages.length - 1; i >= 0; i--) {
+          const serialized = JSON.stringify(cleanResult.messages[i]);
           if (used + serialized.length + 2 > spillInlineMaxChars - 300 && kept.length > 0) break;
-          kept.unshift(result.messages[i]);
+          kept.unshift(cleanResult.messages[i]);
           used += serialized.length + 2;
         }
         return {
-          ...result,
+          ...cleanResult,
           count: kept.length,
-          total_returned: result.messages.length,
-          oldest_ts: kept.length > 0 ? Number(kept[0]?.tsMs || 0) || null : result.oldest_ts,
+          total_returned: cleanResult.messages.length,
+          oldest_ts: kept.length > 0 ? Number(kept[0]?.tsMs || 0) || null : cleanResult.oldest_ts,
           messages: kept,
           spilled: true,
           spill_path: relPath,
-          hint: `Full ${result.messages.length} messages saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect earlier items.`,
+          spill_lines: totalLines,
+          hint: `Full ${cleanResult.messages.length} messages (${totalLines} lines) saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect earlier items.`,
         };
       }
       return {
-        ok: result.ok ?? true,
+        ok: cleanResult.ok ?? true,
         spilled: true,
         spill_path: relPath,
+        spill_lines: totalLines,
         preview: rawJson.slice(0, Math.max(1200, spillInlineMaxChars - 600)),
-        hint: `Full output saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect.`,
+        hint: `Full output (${totalLines} lines) saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect.`,
       };
     } catch (err) {
       logWarn(`[MCP] spill failed for ${toolName}:`, err?.message || err);
-      return result;
+      return cleanResult;
     }
   }
   function getActiveTurn(turnId) {

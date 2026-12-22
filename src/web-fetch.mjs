@@ -8,6 +8,7 @@ import {
 } from "./security.mjs";
 
 const WEB_FETCH_MAX_BYTES = 3 * 1024 * 1024;
+const WEB_FETCH_MAX_SPILL_CHARS = 200000;
 const WEB_FETCH_MAX_REDIRECTS = 5;
 const WEB_FETCH_TIMEOUT_SEC = 18;
 const WEB_FETCH_TOTAL_TIMEOUT_SEC = 30;
@@ -274,6 +275,7 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
             total_chars: fullText.length,
             truncated,
             content: truncated ? fullText.slice(0, maxChars) + "\n...[truncated]" : fullText,
+            ...(fullText.length > maxChars ? { spill_full_content: fullText.slice(0, WEB_FETCH_MAX_SPILL_CHARS) } : {}),
           };
         }
       } catch {}
@@ -338,6 +340,7 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
           total_chars: fullText.length,
           truncated,
           content: truncated ? fullText.slice(0, maxChars) + "\n...[truncated]" : fullText,
+          ...(fullText.length > maxChars ? { spill_full_content: fullText.slice(0, WEB_FETCH_MAX_SPILL_CHARS) } : {}),
         };
       } catch {
         return null;
@@ -410,6 +413,7 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
         truncated,
         truncated_by_size: res.truncatedBySize,
         content: truncated ? combined.slice(0, maxChars) + "\n...[truncated]" : combined,
+        ...(combined.length > maxChars ? { spill_full_content: combined.slice(0, WEB_FETCH_MAX_SPILL_CHARS) } : {}),
       };
     }
 
@@ -424,6 +428,7 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
       truncated,
       truncated_by_size: res.truncatedBySize,
       content: truncated ? rawText.slice(0, maxChars) + "\n...[truncated]" : rawText,
+      ...(rawText.length > maxChars ? { spill_full_content: rawText.slice(0, WEB_FETCH_MAX_SPILL_CHARS) } : {}),
     };
   };
 }

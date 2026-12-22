@@ -194,9 +194,10 @@ test("SC3: mcp-tools spills large web_fetch/qq_get_recent_messages to readable w
       mode: "html_text",
       final_url: "https://example.com/big",
       status: 200,
-      total_chars: 12000,
-      truncated: false,
+      total_chars: 25000,
+      truncated: true,
       content: "A".repeat(12000),
+      spill_full_content: `${"A".repeat(15000)}\nTAIL_MARKER_END`,
     }),
     generateExternalImage: async () => ({}),
     extractRefIdxFromSendResp: () => "",
@@ -219,6 +220,8 @@ test("SC3: mcp-tools spills large web_fetch/qq_get_recent_messages to readable w
     assert.equal(wf.spilled, true);
     assert.ok(wf.spill_path.startsWith(".cache/mcp-spill/"));
     assert.ok(fs.existsSync(path.join(wsDir, wf.spill_path)));
+    assert.ok(fs.readFileSync(path.join(wsDir, wf.spill_path), "utf8").includes("TAIL_MARKER_END"), "spill file must contain full tail past 12k");
+    assert.equal(wf.spill_full_content, undefined, "internal spill_full_content must be stripped from response");
     assert.ok(wf.content.length < 6000);
     assert.equal(wf.mid_turn_user_messages.length, 1);
     assert.equal(wf.mid_turn_user_messages[0].text, "先停一下改查B");
