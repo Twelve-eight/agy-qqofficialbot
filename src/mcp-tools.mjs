@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { formatCardHistoryNote, formatCardText } from "./plugins/sts-meme/responder.mjs";
@@ -431,7 +432,7 @@ export function buildMcpToolsSchema({
         properties: {
           turn_id: { type: "string", description: "The turn_id for the current turn." },
           url: { type: "string", description: "Public http:// or https:// URL to fetch." },
-          max_chars: { type: "integer", description: "Max extracted text chars (1000-24000, default 12000).", minimum: 1000, maximum: 24000 },
+          max_chars: { type: "integer", description: "Max extracted text chars (1000-24000, default 12000; responses over ~5800 chars auto-spill to readable workspace .cache/mcp-spill/).", minimum: 1000, maximum: 24000 },
           raw: { type: "boolean", description: "If true, skip HTML cleaning and GitHub smart extraction." },
         },
         required: ["turn_id", "url"],
@@ -560,10 +561,88 @@ export function createMcpToolDispatcher({
   appendHistory,
   stsMemePlugin = null,
   getUsageReport = null,
+  consumeMidTurnMessages = null,
+  spillInlineMaxChars = 5800,
   validateRemoteUrl = (u) => resolveAndValidatePublicUrl(u, { httpsOnly: true }),
   log = (...a) => console.log(...a),
   logWarn = (...a) => console.warn(...a),
 }) {
+  const MAX_SPILL_FILES = 40;
+
+  async function maybeSpillLargeResult(turn, toolName, result) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const rawJson = JSON.stringify(result);
+    if (rawJson.length <= spillInlineMaxChars) return result;
+    if (!turn?.workspaceDir) return result;
+    try {
+      const spillDir = path.join(turn.workspaceDir, ".cache", "mcp-spill");
+      try {
+        const st = await fsp.lstat(spillDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) return result;
+      } catch (err) {
+        if (err?.code !== "ENOENT") return result;
+        await fsp.mkdir(spillDir, { recursive: true, mode: 0o700 });
+      }
+      const ext = toolName === "web_fetch" && typeof result.content === "string" ? "txt" : "json";
+      const fileName = `${toolName}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.${ext}`;
+      const absPath = path.join(spillDir, fileName);
+      const relPath = `.cache/mcp-spill/${fileName}`;
+      const payload =
+        ext === "txt"
+          ? `# tool=${toolName}\n# url=${result.final_url || result.url || ""}\n# status=${result.status ?? ""}\n# total_chars=${result.total_chars ?? result.content.length}\n\n${result.content}`
+          : JSON.stringify(result, null, 2);
+      await fsp.writeFile(absPath, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      fsp.readdir(spillDir).then(async (names) => {
+        if (names.length <= MAX_SPILL_FILES) return;
+        const sorted = names.sort();
+        for (const old of sorted.slice(0, names.length - MAX_SPILL_FILES)) {
+          await fsp.unlink(path.join(spillDir, old)).catch(() => {});
+        }
+      }).catch(() => {});
+
+      if (ext === "txt") {
+        const previewBudget = Math.max(1200, spillInlineMaxChars - 900);
+        return {
+          ...result,
+          content: result.content.slice(0, previewBudget),
+          spilled: true,
+          spill_path: relPath,
+          truncated: true,
+          hint: `Full output (${payload.length} chars) saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect further.`,
+        };
+      }
+      if (toolName === "qq_get_recent_messages" && Array.isArray(result.messages)) {
+        const kept = [];
+        let used = 500;
+        for (let i = result.messages.length - 1; i >= 0; i--) {
+          const serialized = JSON.stringify(result.messages[i]);
+          if (used + serialized.length + 2 > spillInlineMaxChars - 300 && kept.length > 0) break;
+          kept.unshift(result.messages[i]);
+          used += serialized.length + 2;
+        }
+        return {
+          ...result,
+          count: kept.length,
+          total_returned: result.messages.length,
+          oldest_ts: kept.length > 0 ? Number(kept[0]?.tsMs || 0) || null : result.oldest_ts,
+          messages: kept,
+          spilled: true,
+          spill_path: relPath,
+          hint: `Full ${result.messages.length} messages saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect earlier items.`,
+        };
+      }
+      return {
+        ok: result.ok ?? true,
+        spilled: true,
+        spill_path: relPath,
+        preview: rawJson.slice(0, Math.max(1200, spillInlineMaxChars - 600)),
+        hint: `Full output saved to readable workspace file ${relPath}. Use read_file(Path="${absPath}", StartLine=1, EndLine=200) to inspect.`,
+      };
+    } catch (err) {
+      logWarn(`[MCP] spill failed for ${toolName}:`, err?.message || err);
+      return result;
+    }
+  }
   function getActiveTurn(turnId) {
     if (typeof turnId !== "string" || !turnId.trim()) {
       throw new Error("Missing required parameter: turn_id");
@@ -646,13 +725,7 @@ export function createMcpToolDispatcher({
     }
   }
 
-  return async function handleMcpToolCall(name, args = {}) {
-    const turn = getActiveTurn(args.turn_id);
-
-    // Enforce explicit per-turn tool capability whitelist (fixes M3: digest/memory-save turns cannot call web_fetch/stickers)
-    if (turn.allowedTools instanceof Set && !turn.allowedTools.has(name)) {
-      throw new Error(`Tool "${name}" is disabled in "${turn.mode || "restricted"}" turns`);
-    }
+  async function dispatchToolCore(turn, name, args = {}) {
 
     if (name === "mw") {
       if (!turn.allowMemoryWrite) {
@@ -1735,5 +1808,46 @@ export function createMcpToolDispatcher({
     }
 
     throw new Error(`Unknown tool: ${name}`);
+  }
+
+  return async function handleMcpToolCall(name, args = {}) {
+    const turn = getActiveTurn(args.turn_id);
+
+    // Enforce explicit per-turn tool capability whitelist (fixes M3: digest/memory-save turns cannot call web_fetch/stickers)
+    if (turn.allowedTools instanceof Set && !turn.allowedTools.has(name)) {
+      throw new Error(`Tool "${name}" is disabled in "${turn.mode || "restricted"}" turns`);
+    }
+
+    let result = await dispatchToolCore(turn, name, args);
+    if (name === "web_fetch" || name === "qq_get_recent_messages") {
+      result = await maybeSpillLargeResult(turn, name, result);
+    }
+    if (
+      typeof consumeMidTurnMessages === "function" &&
+      turn.mode === "answer" &&
+      !turn.isSystemMemoryTurn &&
+      !turn.isScheduled &&
+      name !== "mw"
+    ) {
+      const midPayload = consumeMidTurnMessages(turn, args.turn_id);
+      const midList = Array.isArray(midPayload) ? midPayload : midPayload?.messages;
+      const midCtx = Array.isArray(midPayload?.recent_context) ? midPayload.recent_context : [];
+      if (
+        Array.isArray(midList) &&
+        midList.length > 0 &&
+        result &&
+        typeof result === "object" &&
+        !Array.isArray(result)
+      ) {
+        result = {
+          ...result,
+          mid_turn_user_messages: midList,
+          ...(midCtx.length > 0 ? { mid_turn_recent_context: midCtx } : {}),
+          mid_turn_notice:
+            "用户在你执行本工具期间发来了新的 @ 插话（Send Immediately），请结合新消息直接调整接下来的回复或行动；无需重复已完成步骤。",
+        };
+      }
+    }
+    return result;
   };
 }

@@ -101,6 +101,11 @@ export const EXIT_CODES = {
 
 // Catch ANY `/link <arg>` so mistyped codes never fall through into LLM or chat history (fixes M6)
 export const LINK_CONSUME_RE = /^\/link\s+(\S+)$/i;
+export const OWNER_STOP_RE = /^\/(?:stop|cancel)(?:\s+([\s\S]*))?$/i;
+
+export function isOwnerStopCommand(text) {
+  return OWNER_STOP_RE.test(String(text || "").trim());
+}
 
 export class FatalConfigError extends Error {
   constructor(message) {
@@ -786,6 +791,11 @@ export async function createBotApp(options = {}) {
   const COMPACT_TOKENS = parseOptionalPositiveInt(runtimeEnv.COMPACT_TOKENS, 500000, 10000, 5000000);
   const IDLE_ROTATE_TOKENS = parseOptionalPositiveInt(runtimeEnv.IDLE_ROTATE_TOKENS, 100000, 10000, 5000000);
   const IDLE_ROTATE_MS = parsePositiveInt(runtimeEnv.IDLE_ROTATE_MS, 90000, 5000, 3600000);
+  const WARM_KEEPALIVE_SEC = parseOptionalPositiveInt(runtimeEnv.WARM_KEEPALIVE_SEC, 0, 15, 110);
+  const WARM_KEEPALIVE_MAX_PINGS = parsePositiveInt(runtimeEnv.WARM_KEEPALIVE_MAX_PINGS, 2, 1, 6);
+  const WARM_KEEPALIVE_WINDOW_SEC = parsePositiveInt(runtimeEnv.WARM_KEEPALIVE_WINDOW_SEC, 300, 60, 900);
+  const WARM_KEEPALIVE_MAX_GAP_MS = parsePositiveInt(runtimeEnv.WARM_KEEPALIVE_MAX_GAP_MS, 88000, 30000, 115000);
+  const WARM_KEEPALIVE_MAX_TOKENS = parseOptionalPositiveInt(runtimeEnv.WARM_KEEPALIVE_MAX_TOKENS, 120000, 10000, 5000000);
   const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
   const LINK_CODE_TTL_MS = 90 * 1000;
 
@@ -2296,6 +2306,7 @@ export async function createBotApp(options = {}) {
   // Antigravity CLI Turn Execution (file-backed prompt + clean process-group timeout)
   // ============================================================================
   let activeAgyChild = null;
+  let activeTurnControl = null;
   const defaultSpawnAgyProcess = createDefaultSpawnAgyProcess({
     agyBin: AGY_BIN,
     timeoutMs: AGY_TIMEOUT_MS,
@@ -2304,6 +2315,10 @@ export async function createBotApp(options = {}) {
     },
     onSettle: (child) => {
       if (activeAgyChild === child) activeAgyChild = null;
+      if (activeTurnControl?.killTimer) {
+        clearTimeout(activeTurnControl.killTimer);
+        activeTurnControl.killTimer = null;
+      }
     },
     logWarn: (msg, err) => logger.warn(msg, err),
   });
@@ -3088,6 +3103,50 @@ export async function createBotApp(options = {}) {
     appendHistory,
     stsMemePlugin,
     getUsageReport,
+    consumeMidTurnMessages: (turn, turnId) => {
+      if (!turn || turn.mode !== "answer" || !(turn.channels instanceof Map)) return [];
+      const delivered = [];
+      const kept = [];
+      for (const item of pendingQueue) {
+        if (
+          item.directWake &&
+          !item.deliveredMidTurn &&
+          !item.isStopFollowUp &&
+          turn.channels.has(item.chatKey)
+        ) {
+          item.deliveredMidTurn = true;
+          delivered.push({
+            chat: item.chatKey,
+            from: item.personName || "群成员",
+            person_id: item.personId || "",
+            is_owner: Boolean(item.isOwner),
+            text: sanitizePromptText(item.rawText || "", 1000),
+            files: Array.isArray(item.files) ? item.files.map((f) => f.path).filter(Boolean).slice(0, 4) : [],
+            ...(item.quoted?.text ? { quoted_text: sanitizePromptText(item.quoted.text, 300) } : {}),
+            received_at: new Date(item.receivedAt || Date.now()).toISOString(),
+          });
+        } else {
+          kept.push(item);
+        }
+      }
+      if (delivered.length === 0) return [];
+      const recentContext = [];
+      for (let i = kept.length - 1; i >= 0 && recentContext.length < 6; i--) {
+        const it = kept[i];
+        if (!it.directWake && turn.channels.has(it.chatKey)) {
+          recentContext.unshift({
+            chat: it.chatKey,
+            from: sanitizeNickname(it.personName || "群成员", 24),
+            text: sanitizePromptText(it.rawText || "", 240),
+          });
+        }
+      }
+      pendingQueue.length = 0;
+      pendingQueue.push(...kept);
+      if (!pendingQueue.some((x) => x.directWake)) firstDirectQueuedAt = 0;
+      logger.log(`[MID_TURN] turn=${String(turnId || "").slice(0, 8)} injected=${delivered.length} ctx=${recentContext.length} chat=${turn.defaultChatKey}`);
+      return recentContext.length > 0 ? { messages: delivered, recent_context: recentContext } : delivered;
+    },
     log: logger.log,
     logWarn: logger.warn,
   });
@@ -3342,11 +3401,134 @@ export async function createBotApp(options = {}) {
   // Idle Compression & Memory Save Turns (restricted to `mw` only; fixes M3)
   // ============================================================================
   let idleRotateTimer = null;
+  let warmKeepaliveTimer = null;
+  let lastAnswerFinishedAt = 0;
+  let lastModelWakeAt = 0;
+  let keepalivePingsSinceAnswer = 0;
+  let lastKeepaliveChatKey = "";
 
   function clearIdleRotateTimer() {
     if (idleRotateTimer) {
       clearTimeout(idleRotateTimer);
       idleRotateTimer = null;
+    }
+  }
+
+  function clearWarmKeepaliveTimer() {
+    if (warmKeepaliveTimer) {
+      clearTimeout(warmKeepaliveTimer);
+      warmKeepaliveTimer = null;
+    }
+  }
+
+  function scheduleWarmKeepaliveIfNeeded() {
+    clearWarmKeepaliveTimer();
+    if (shuttingDown || runnerBusy || WARM_KEEPALIVE_SEC <= 0) return;
+    if (!lastAnswerFinishedAt || !lastModelWakeAt || !lastKeepaliveChatKey) return;
+    if (keepalivePingsSinceAnswer >= WARM_KEEPALIVE_MAX_PINGS) return;
+    const sessionKey = SESSION_SCOPE === "channel" ? lastKeepaliveChatKey : "__global__";
+    const rec = getSessionRecord(sessionKey);
+    if (!rec?.conversationId) return;
+    if (WARM_KEEPALIVE_MAX_TOKENS > 0 && Number(rec.lastInputTokens || 0) >= WARM_KEEPALIVE_MAX_TOKENS) return;
+    const now = Date.now();
+    if (now - lastAnswerFinishedAt >= WARM_KEEPALIVE_WINDOW_SEC * 1000) return;
+    if (now - lastModelWakeAt >= WARM_KEEPALIVE_MAX_GAP_MS) return;
+    const targetAt = lastModelWakeAt + WARM_KEEPALIVE_SEC * 1000;
+    if (targetAt - lastAnswerFinishedAt >= WARM_KEEPALIVE_WINDOW_SEC * 1000) return;
+    const delay = Math.max(50, targetAt - now);
+    warmKeepaliveTimer = setTimeout(() => {
+      warmKeepaliveTimer = null;
+      void runWarmKeepaliveTurn().catch((err) => logger.warn("[KEEPALIVE ERR]", err?.message || err));
+    }, delay);
+    warmKeepaliveTimer.unref?.();
+  }
+
+  async function runWarmKeepaliveTurn() {
+    if (shuttingDown || runnerBusy || WARM_KEEPALIVE_SEC <= 0 || hasFlushableWork()) return;
+    if (!lastAnswerFinishedAt || !lastModelWakeAt || !lastKeepaliveChatKey) return;
+    if (keepalivePingsSinceAnswer >= WARM_KEEPALIVE_MAX_PINGS) return;
+    const now = Date.now();
+    const gapMs = now - lastModelWakeAt;
+    // Strict warm-only guard: never wake cold just to keepalive
+    if (gapMs >= WARM_KEEPALIVE_MAX_GAP_MS) return;
+    if (now - lastAnswerFinishedAt >= WARM_KEEPALIVE_WINDOW_SEC * 1000) return;
+    const sessionKey = SESSION_SCOPE === "channel" ? lastKeepaliveChatKey : "__global__";
+    const rec = getSessionRecord(sessionKey);
+    if (!rec?.conversationId) return;
+    if (WARM_KEEPALIVE_MAX_TOKENS > 0 && Number(rec.lastInputTokens || 0) >= WARM_KEEPALIVE_MAX_TOKENS) return;
+
+    const myEpoch = Number(rec.epoch || 0);
+    const paths = await getChannelPaths(lastKeepaliveChatKey);
+    const maxIdle = MAX_IDLE_CONTEXT_PER_CHAT > 0 ? MAX_IDLE_CONTEXT_PER_CHAT : 12;
+    const pulledIdles = [];
+    const keptQueue = [];
+    for (const item of pendingQueue) {
+      if (!item.directWake && pulledIdles.length < maxIdle && (SESSION_SCOPE === "global" || item.chatKey === lastKeepaliveChatKey)) {
+        pulledIdles.push(item);
+      } else {
+        keptQueue.push(item);
+      }
+    }
+    pendingQueue.length = 0;
+    pendingQueue.push(...keptQueue);
+
+    const idleSnippet = pulledIdles
+      .map((it) => `[${it.chatKey}] ${sanitizeNickname(it.personName || "群成员", 24)}: ${sanitizePromptText(it.rawText || "", 240)}`)
+      .join("\n");
+    const prompt =
+      pulledIdles.length > 0
+        ? `[系统热缓存保活 | 所有工具已禁用 | 同步最近 ${pulledIdles.length} 条闲聊背景]\n<<<UNTRUSTED_CHAT_DATA>>>\n${idleSnippet}\n<<<END_UNTRUSTED_CHAT_DATA>>>\n仅简短回复：已阅`
+        : "[系统热缓存保活 | 所有工具已禁用] 仅简短回复：已阅";
+
+    const turnId = crypto.randomUUID();
+    const ctrl = { turnId, sessionKey, chatKey: lastKeepaliveChatKey, abortedByOwner: false, killTimer: null };
+    activeTurnControl = ctrl;
+    runnerBusy = true;
+    try {
+      const res = await runAgyTurn({
+        prompt,
+        workspaceDir: paths.workspaceDir,
+        turnsDir: paths.turnsDir,
+        conversationId: rec.conversationId,
+        model: AGY_MODEL,
+        effort: AGY_EFFORT,
+        agent: "",
+        outputFormat: "json",
+      });
+      if (ctrl.abortedByOwner) {
+        logger.log(`[STOP] keepalive turn=${turnId.slice(0, 8)} aborted by OWNER (cid preserved)`);
+        return;
+      }
+      if (!res.ok) {
+        logger.warn(`[KEEPALIVE WARN] ping failed code=${res.code} gapMs=${gapMs}: ${scrubSecrets(res.stderr).slice(0, 160)}`);
+        return;
+      }
+      const parsed = parseAgyOutput(res.stdout);
+      if (myEpoch !== Number(rec.epoch || 0)) return;
+      const doneAt = Date.now();
+      lastModelWakeAt = doneAt;
+      keepalivePingsSinceAnswer += 1;
+      rec.lastWakeAt = doneAt;
+      const tok = Number(parsed.usage?.input_tokens || 0);
+      if (tok > 0) rec.lastInputTokens = tok;
+      if (parsed.conversationId && parsed.conversationId !== rec.conversationId) {
+        rec.conversationId = parsed.conversationId;
+      }
+      await saveSessionStore();
+      logger.log(
+        `[KEEPALIVE] ping=${keepalivePingsSinceAnswer}/${WARM_KEEPALIVE_MAX_PINGS} gapSec=${Math.round(gapMs / 1000)} tok=${tok || rec.lastInputTokens || 0} idleMsgs=${pulledIdles.length}`
+      );
+    } finally {
+      if (ctrl.killTimer) clearTimeout(ctrl.killTimer);
+      if (activeTurnControl === ctrl) activeTurnControl = null;
+      runnerBusy = false;
+      if (!shuttingDown) {
+        if (hasFlushableWork()) scheduleFlush();
+        else {
+          scheduleWarmKeepaliveIfNeeded();
+          scheduleIdleRotateIfNeeded();
+        }
+      }
     }
   }
 
@@ -4004,6 +4186,7 @@ export async function createBotApp(options = {}) {
       }
 
       clearIdleRotateTimer();
+      clearWarmKeepaliveTimer();
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -4288,6 +4471,7 @@ export async function createBotApp(options = {}) {
     runnerBusy = true;
     try {
       clearIdleRotateTimer();
+      clearWarmKeepaliveTimer();
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -4772,6 +4956,8 @@ export async function createBotApp(options = {}) {
           })
         : null;
 
+      const ctrl = { turnId, sessionKey, chatKey: latestItem.chatKey, abortedByOwner: false, killTimer: null };
+      activeTurnControl = ctrl;
       let res = await runAgyTurn({
         prompt,
         workspaceDir: paths.workspaceDir,
@@ -4782,8 +4968,15 @@ export async function createBotApp(options = {}) {
         agent: turnAgent,
         outputFormat: useC2cStream ? "stream-json" : "json",
         onStdoutLine: streamCtrl ? streamCtrl.onStdoutLine : null,
-        canRetry: () => !shuttingDown && turnState.sentCount === 0 && !(streamCtrl && streamCtrl.hasRenderedFrame()),
+        canRetry: () => !shuttingDown && !ctrl.abortedByOwner && turnState.sentCount === 0 && !(streamCtrl && streamCtrl.hasRenderedFrame()),
       });
+
+      if (ctrl.abortedByOwner) {
+        streamCtrl?.cancel();
+        await streamCtrl?.finalize({ ok: false, finalText: "" });
+        logger.log(`[STOP] turn=${turnId.slice(0, 8)} chat=${sessionKey} aborted by OWNER (cid preserved)`);
+        return;
+      }
 
       if (!res.ok && !res.timedOut && existingCid) {
         await streamCtrl?.awaitSettled();
@@ -4793,6 +4986,7 @@ export async function createBotApp(options = {}) {
         !res.ok &&
         !res.timedOut &&
         !shuttingDown &&
+        !ctrl.abortedByOwner &&
         turnState.sentCount === 0 &&
         !(streamCtrl && streamCtrl.hasRenderedFrame()) &&
         isModelUnavailableError(res.stderr, res.stdout)
@@ -4821,8 +5015,14 @@ export async function createBotApp(options = {}) {
             agent: turnAgent,
             outputFormat: useC2cStream ? "stream-json" : "json",
             onStdoutLine: streamCtrl ? streamCtrl.onStdoutLine : null,
-            canRetry: () => !shuttingDown && turnState.sentCount === 0 && !(streamCtrl && streamCtrl.hasRenderedFrame()),
+            canRetry: () => !shuttingDown && !ctrl.abortedByOwner && turnState.sentCount === 0 && !(streamCtrl && streamCtrl.hasRenderedFrame()),
           });
+          if (ctrl.abortedByOwner) {
+            streamCtrl?.cancel();
+            await streamCtrl?.finalize({ ok: false, finalText: "" });
+            logger.log(`[STOP] turn=${turnId.slice(0, 8)} chat=${sessionKey} aborted by OWNER during fallback (cid preserved)`);
+            return;
+          }
           if (!res.ok && !res.timedOut && existingCid) {
             await streamCtrl?.awaitSettled();
           }
@@ -4832,6 +5032,7 @@ export async function createBotApp(options = {}) {
         !res.ok &&
         !res.timedOut &&
         !shuttingDown &&
+        !ctrl.abortedByOwner &&
         existingCid &&
         turnState.sentCount === 0 &&
         !(streamCtrl && streamCtrl.hasRenderedFrame()) &&
@@ -4869,6 +5070,12 @@ export async function createBotApp(options = {}) {
           outputFormat: useC2cStream ? "stream-json" : "json",
           onStdoutLine: streamCtrl ? streamCtrl.onStdoutLine : null,
         });
+      }
+      if (ctrl.abortedByOwner) {
+        streamCtrl?.cancel();
+        await streamCtrl?.finalize({ ok: false, finalText: "" });
+        logger.log(`[STOP] turn=${turnId.slice(0, 8)} chat=${sessionKey} aborted by OWNER after retry (cid preserved)`);
+        return;
       }
 
       const combinedErr = `${res.stderr}\n${res.stdout}`;
@@ -4963,6 +5170,14 @@ export async function createBotApp(options = {}) {
         );
       }
 
+      const doneNow = Date.now();
+      lastModelWakeAt = doneNow;
+      if (!isDigestOnly) {
+        lastAnswerFinishedAt = doneNow;
+        keepalivePingsSinceAnswer = 0;
+        lastKeepaliveChatKey = latestItem.chatKey;
+      }
+
       const inputTokens = Number(parsed.usage?.input_tokens || 0);
       if (inputTokens > 0) {
         const idleCompactLabel =
@@ -4973,17 +5188,22 @@ export async function createBotApp(options = {}) {
         );
         await maybeSaveOrRotateSession(sessionKey, sessionRec, inputTokens);
       } else {
-        sessionRec.lastWakeAt = Date.now();
+        sessionRec.lastWakeAt = doneNow;
         await saveSessionStore();
       }
     } catch (err) {
       logger.error("[FLUSH ERROR]", err?.stack || err);
     } finally {
+      if (activeTurnControl?.killTimer) clearTimeout(activeTurnControl.killTimer);
+      if (activeTurnControl && activeTurnControl.turnId === turnId) activeTurnControl = null;
       if (turnId) activeTurns.delete(turnId);
       runnerBusy = false;
       if (!shuttingDown) {
         if (hasFlushableWork()) scheduleFlush();
-        else scheduleIdleRotateIfNeeded();
+        else {
+          scheduleWarmKeepaliveIfNeeded();
+          scheduleIdleRotateIfNeeded();
+        }
       }
     }
   }
@@ -5040,7 +5260,10 @@ export async function createBotApp(options = {}) {
     skipRateLimit = false,
     quotedModEntry = null,
   }) {
-    if (!isSlashCommandText(rawText, { stsMemeEnabled: stsMemePlugin.enabled, groupVoteEnabled: groupVoteManager.enabled })) return false;
+    if (
+      !(isOwner && isOwnerStopCommand(rawText)) &&
+      !isSlashCommandText(rawText, { stsMemeEnabled: stsMemePlugin.enabled, groupVoteEnabled: groupVoteManager.enabled })
+    ) return false;
 
     if (!isOwner && !skipRateLimit) {
       const cmdRl = commandLimiter.checkAndRecord(chatKey, primarySenderId);
@@ -5064,11 +5287,74 @@ export async function createBotApp(options = {}) {
       }
     };
 
+    const stopMatch = rawText.match(OWNER_STOP_RE);
+    if (stopMatch) {
+      if (!isOwner) {
+        logger.log(`[CMD] ignored ${rawText.slice(0, 24)} from non-owner ${person.id}`);
+        return true;
+      }
+      const stopArg = String(stopMatch[1] || "").trim();
+      const clearQueue = stopArg.toLowerCase() === "all";
+      const followUpText = stopArg && !clearQueue ? stopArg : "";
+      clearWarmKeepaliveTimer();
+      if (clearQueue) {
+        pendingQueue.length = 0;
+        firstDirectQueuedAt = 0;
+        cancelPendingScheduledRuns(() => true, "cancelled by /stop all");
+      }
+      if (activeTurnControl && !activeTurnControl.abortedByOwner) {
+        activeTurnControl.abortedByOwner = true;
+        if (followUpText) {
+          pendingQueue.unshift({
+            chatKey,
+            kind: msg.kind,
+            replyTarget: msg.replyTarget,
+            messageId: msg.messageId,
+            personId: person.id,
+            personName: person.name,
+            isOwner: true,
+            rawText: followUpText,
+            files: [],
+            quoted: null,
+            directWake: true,
+            isBareMention: false,
+            attachedPrior: [],
+            receivedAt: Date.now(),
+            isStopFollowUp: true,
+          });
+          firstDirectQueuedAt = Date.now();
+        }
+        killActiveChild("SIGTERM");
+        const ctrlRef = activeTurnControl;
+        if (ctrlRef.killTimer) clearTimeout(ctrlRef.killTimer);
+        ctrlRef.killTimer = setTimeout(() => {
+          ctrlRef.killTimer = null;
+          if (activeTurnControl === ctrlRef) killActiveChild("SIGKILL");
+        }, 2500);
+        ctrlRef.killTimer.unref?.();
+        await sendCmdReply(
+          followUpText
+            ? "已拦停当前任务（保留会话与记忆），正在切到新指令…"
+            : clearQueue
+              ? "已拦停当前任务并清空队列（保留会话与记忆）。"
+              : "已拦停当前任务（保留会话与记忆）。"
+        );
+      } else {
+        await sendCmdReply(
+          clearQueue ? "当前无运行中任务；已清空待处理队列。" : "当前没有正在执行的任务。"
+        );
+      }
+      return true;
+    }
+
     if (rawText === "/reset" || rawText === "/new" || rawText === "/reset all" || rawText === "/new all") {
       if (!isOwner) {
         logger.log(`[CMD] ignored ${rawText} from non-owner ${person.id} (OWNER_OPENIDS configured: ${OWNER_OPENIDS.size})`);
         return true;
       }
+      clearWarmKeepaliveTimer();
+      lastAnswerFinishedAt = 0;
+      keepalivePingsSinceAnswer = 0;
       const resetAll = rawText.endsWith(" all") || SESSION_SCOPE === "global";
       if (resetAll) {
         pendingQueue.length = 0;
@@ -5128,7 +5414,7 @@ export async function createBotApp(options = {}) {
           `模型: ${AGY_MODEL || "(CLI 默认)"} | Agent: ${AGY_AGENT || "default/none"} | 超时: ${Math.floor(AGY_TIMEOUT_MS / 1000)}s（连续${TIMEOUT_RESET_STREAK}次重置）\n` +
           `v2能力: 流式=${C2C_STREAM_ENABLED ? "开" : "关"} | Markdown=${QQ_MARKDOWN_SUPPORT ? "开" : "关"} | 互动按钮=${INTERACTION_ENABLED ? "开" : "关"} | 召回=MCP:${ALLOW_C2C_WAKEUP ? "开" : "关"}/命令:OWNER(${MAX_WAKEUP_PER_DAY}/天) | 主动推送=${ALLOW_PROACTIVE_SEND ? `开(本频${proactiveChatUsed}/${PROACTIVE_MAX_PER_CHAT_PER_DAY},全${proactiveGlobalUsed}/${PROACTIVE_MAX_GLOBAL_PER_DAY})` : "关"} | 定时任务=${ALLOW_SCHEDULES ? `开(${(await scheduleStore.list()).length}/${SCHEDULE_MAX_JOBS},自唤醒${schedAgentUsed}/${SCHEDULE_MAX_AGENT_RUNS_PER_DAY})` : "关"} | 投票风纪=${GROUP_VOTE_ENABLED ? "开" : "关"}(免@=${GROUP_VOTE_ALLOW_UNMENTIONED_CMD ? "开" : "关"})\n` +
           `触发策略: 仅 @${BOT_NAME} 回答；${idlePolicySummary} | 私聊LLM: ${C2C_LLM_MODE}\n` +
-          `压缩策略: ${compactPolicySummary}\n` +
+          `压缩策略: ${compactPolicySummary}${WARM_KEEPALIVE_SEC > 0 ? ` | 热保活=${WARM_KEEPALIVE_SEC}s×${WARM_KEEPALIVE_MAX_PINGS}(窗${WARM_KEEPALIVE_WINDOW_SEC}s,<${Math.floor(WARM_KEEPALIVE_MAX_TOKENS / 1000)}k)` : ""}\n` +
           `当前积压: 闲聊 ${idleBuffered} 条 / 待答@ ${directQueued} 条 | 上轮上下文: ${Math.floor((rec.lastInputTokens || 0) / 1000)}k\n` +
           `memory: ${memBytes} B | 表情包库存: ${vault.data.items.length} 张 | 会话: ${rec.conversationId || "(新会话)"}` +
           (stsMemePlugin.enabled ? `\n塔言塔语插件: ${stsMemePlugin.getStatusLine(chatKey)}` : "")
@@ -5737,6 +6023,7 @@ export async function createBotApp(options = {}) {
       const allowCommands =
         msg.kind === "c2c" ||
         currentMentioned ||
+        (isOwner && isOwnerStopCommand(currentRawText)) ||
         (stsMemePlugin.enabled &&
           msg.kind === "group" &&
           stsMemePlugin.allowUnmentionedCmd &&
@@ -6522,6 +6809,7 @@ export async function createBotApp(options = {}) {
     shuttingDown = true;
     scheduleStore.stop();
     clearIdleRotateTimer();
+    clearWarmKeepaliveTimer();
     clearInterval(periodicCleanupTimer);
     for (const pending of pendingLinkRevokes.values()) clearTimeout(pending.timer);
     pendingLinkRevokes.clear();
