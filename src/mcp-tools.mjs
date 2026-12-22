@@ -1844,7 +1844,7 @@ export function createMcpToolDispatcher({
           mid_turn_user_messages: midList,
           ...(midCtx.length > 0 ? { mid_turn_recent_context: midCtx } : {}),
           mid_turn_notice:
-            "用户在你执行本工具期间发来了新的 @ 插话（Send Immediately），请结合新消息直接调整接下来的回复或行动；无需重复已完成步骤。",
+            "用户在你执行本工具期间发来了新的 @ 插话（Send Immediately），请结合新消息直接调整接下来的回复或行动；无需重复已完成步骤。若包含 mid_turn_recent_context，仅作背景参考，无需逐条回应。",
         };
       }
     }

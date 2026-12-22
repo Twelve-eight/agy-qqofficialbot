@@ -3105,10 +3105,12 @@ export async function createBotApp(options = {}) {
     getUsageReport,
     consumeMidTurnMessages: (turn, turnId) => {
       if (!turn || turn.mode !== "answer" || !(turn.channels instanceof Map)) return [];
+      const MAX_MID_TURN_MESSAGES = 5;
       const delivered = [];
       const kept = [];
       for (const item of pendingQueue) {
         if (
+          delivered.length < MAX_MID_TURN_MESSAGES &&
           item.directWake &&
           !item.deliveredMidTurn &&
           !item.isStopFollowUp &&

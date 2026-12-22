@@ -223,6 +223,7 @@ test("SC3: mcp-tools spills large web_fetch/qq_get_recent_messages to readable w
     assert.equal(wf.mid_turn_user_messages.length, 1);
     assert.equal(wf.mid_turn_user_messages[0].text, "先停一下改查B");
     assert.equal(wf.mid_turn_recent_context.length, 1);
+    assert.ok(wf.mid_turn_notice.includes("仅作背景参考"));
     // Security invariant: injecting an OWNER message never escalates a non-owner turn
     assert.equal(turn.hasOwner, false);
 
