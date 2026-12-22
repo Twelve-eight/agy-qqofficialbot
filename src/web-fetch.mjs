@@ -6,6 +6,7 @@ import {
   buildSafeChildEnv,
   resolveAndValidatePublicUrl,
 } from "./security.mjs";
+import { findChromiumBinary, renderUrlWithChromium } from "./web-fetch-js.mjs";
 
 const WEB_FETCH_MAX_BYTES = 3 * 1024 * 1024;
 const WEB_FETCH_MAX_SPILL_CHARS = 200000;
@@ -350,10 +351,64 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
     return null;
   }
 
-  return async function handleWebFetch({ url, max_chars, raw }) {
+  return async function handleWebFetch({ url, max_chars, raw, render_js, wait_ms }) {
     const safeUrl = assertSafePublicUrl(url);
     const maxChars = Math.max(1000, Math.min(24000, Number(max_chars) || 12000));
     const useRaw = Boolean(raw);
+
+    if (render_js) {
+      if (!findChromiumBinary()) {
+        return {
+          ok: false,
+          mode: "js_rendered_html",
+          final_url: safeUrl,
+          error: "Headless Chromium is not installed on this host.",
+        };
+      }
+      const rendered = await renderUrlWithChromium(safeUrl, {
+        proxy,
+        baseEnv,
+        extraEnvAllow,
+        waitMs: wait_ms,
+        maxBytes: WEB_FETCH_MAX_BYTES,
+      });
+      if (useRaw) {
+        const truncated = rendered.html.length > maxChars;
+        return {
+          ok: true,
+          mode: "js_rendered_raw",
+          final_url: safeUrl,
+          status: 200,
+          content_type: "text/html",
+          total_chars: rendered.html.length,
+          truncated,
+          truncated_by_size: rendered.truncatedBySize,
+          blocked_subrequests: rendered.blockedSubrequests,
+          content: truncated ? rendered.html.slice(0, maxChars) + "\n...[truncated]" : rendered.html,
+          ...(rendered.html.length > maxChars ? { spill_full_content: rendered.html.slice(0, WEB_FETCH_MAX_SPILL_CHARS) } : {}),
+        };
+      }
+      const { title, description, text } = extractReadableTextFromHtml(rendered.html);
+      const headerParts = [];
+      if (title) headerParts.push(`Title: ${title}`);
+      if (description) headerParts.push(`Description: ${description}`);
+      const combined = headerParts.length > 0 ? `${headerParts.join("\n")}\n\n${text}` : text;
+      const truncated = combined.length > maxChars;
+      return {
+        ok: true,
+        mode: "js_rendered_html",
+        final_url: safeUrl,
+        status: 200,
+        content_type: "text/html",
+        title,
+        total_chars: combined.length,
+        truncated,
+        truncated_by_size: rendered.truncatedBySize,
+        blocked_subrequests: rendered.blockedSubrequests,
+        content: truncated ? combined.slice(0, maxChars) + "\n...[truncated]" : combined,
+        ...(combined.length > maxChars ? { spill_full_content: combined.slice(0, WEB_FETCH_MAX_SPILL_CHARS) } : {}),
+      };
+    }
 
     if (!useRaw) {
       const ghResult = await tryFetchGithubSmart(safeUrl, maxChars);

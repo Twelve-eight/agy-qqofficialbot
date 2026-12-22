@@ -460,7 +460,7 @@ export function buildMcpToolsSchema({
     {
       name: "web_fetch",
       description:
-        "Fetch and read a public HTTP/HTTPS URL with per-hop DNS SSRF validation, HTML cleaning, and GitHub repo/file extraction. Requires active turn_id.",
+        "Fetch and read a public HTTP/HTTPS URL with per-hop DNS SSRF validation, HTML cleaning, GitHub repo/file extraction, and optional headless Chromium JS rendering (render_js=true, SSRF-filtered proxy, no login bypass). Requires active turn_id.",
       inputSchema: {
         type: "object",
         properties: {
@@ -468,6 +468,8 @@ export function buildMcpToolsSchema({
           url: { type: "string", description: "Public http:// or https:// URL to fetch." },
           max_chars: { type: "integer", description: "Max extracted text chars (1000-24000, default 12000; responses over ~5800 chars auto-spill to readable workspace .cache/mcp-spill/).", minimum: 1000, maximum: 24000 },
           raw: { type: "boolean", description: "If true, skip HTML cleaning and GitHub smart extraction." },
+          render_js: { type: "boolean", description: "If true, render client-side JS using sandboxed headless Chromium behind a strict SSRF-filtering proxy (slower; use only when plain fetch lacks JS-rendered content)." },
+          wait_ms: { type: "integer", description: "Optional virtual-time JS render budget in ms when render_js=true (2000-15000, default 8000).", minimum: 2000, maximum: 15000 },
         },
         required: ["turn_id", "url"],
       },

@@ -7,6 +7,7 @@ import { createBotApp, isOwnerStopCommand } from "../src/bot.mjs";
 import { createGroupRoleTracker, createGroupVoteManager } from "../src/group-vote.mjs";
 import { createMcpToolDispatcher } from "../src/mcp-tools.mjs";
 import { patchProtectedMemoryFile, resolveWorkspaceFileStrict, writeProtectedMemoryFile } from "../src/storage-guards.mjs";
+import { createSsrfFilteringProxy } from "../src/web-fetch-js.mjs";
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -556,5 +557,39 @@ test("SC6: /vote mute @OtherBot while quoting a human rejects instead of targeti
   } finally {
     mgr.clearAllTimers();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SC7: createSsrfFilteringProxy rejects loopback, metadata, non-80/443, and IPv6 loopback", async () => {
+  const net = await import("node:net");
+  const proxy = createSsrfFilteringProxy();
+  const proxyUrl = await proxy.listen();
+  const u = new URL(proxyUrl);
+  const sendRaw = (reqStr) =>
+    new Promise((resolve) => {
+      const sock = net.connect(Number(u.port), "127.0.0.1", () => sock.write(reqStr));
+      let data = "";
+      sock.on("data", (d) => {
+        data += d.toString("latin1");
+      });
+      sock.on("end", () => resolve(data));
+      sock.on("error", () => resolve(data));
+      setTimeout(() => {
+        sock.destroy();
+        resolve(data);
+      }, 2000);
+    });
+  try {
+    const r1 = await sendRaw("GET http://127.0.0.1:18791/mcp HTTP/1.1\r\nHost: 127.0.0.1:18791\r\nConnection: close\r\n\r\n");
+    assert.match(r1, /^HTTP\/1\.1 403 /);
+    const r2 = await sendRaw("CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\n\r\n");
+    assert.match(r2, /^HTTP\/1\.1 403 /);
+    const r3 = await sendRaw("CONNECT example.com:8080 HTTP/1.1\r\nHost: example.com:8080\r\n\r\n");
+    assert.match(r3, /^HTTP\/1\.1 403 /);
+    const r4 = await sendRaw("GET http://[::1]/ HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n");
+    assert.match(r4, /^HTTP\/1\.1 403 /);
+    assert.equal(proxy.blockedHosts.length, 4);
+  } finally {
+    await proxy.close();
   }
 });
