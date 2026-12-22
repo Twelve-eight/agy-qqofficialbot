@@ -269,15 +269,17 @@ export function resolveWorkspaceFileStrict(
     const turnsReal = path.resolve(activeWsReal, ".turns");
     const spillReal = path.resolve(activeWsReal, ".cache", "mcp-spill");
     const notesReal = path.resolve(activeWsReal, "notes");
+    const deskReal = path.resolve(activeWsReal, "desk");
     if (
       base === "memory.md" ||
       base === "memory.md.bak" ||
       base === "people.md" ||
       isPathInsideDir(real, turnsReal) ||
       isPathInsideDir(real, spillReal) ||
-      isPathInsideDir(real, notesReal)
+      isPathInsideDir(real, notesReal) ||
+      isPathInsideDir(real, deskReal)
     ) {
-      throw new Error("Sending internal memory/people/notes/turn/spill files to QQ is not permitted");
+      throw new Error("Sending internal memory/people/notes/desk/turn/spill files to QQ is not permitted");
     }
   }
 

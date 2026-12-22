@@ -2764,7 +2764,7 @@ export async function createBotApp(options = {}) {
   }
 
   // ============================================================================
-  // In-process Streamable HTTP MCP Server (24 tools, mandatory auth + crash-safe)
+  // In-process Streamable HTTP MCP Server (26 tools, mandatory auth + crash-safe)
   // ============================================================================
   const handleWebFetch = createWebFetcher({
     proxy: AGY_PROXY,
@@ -3166,6 +3166,62 @@ export async function createBotApp(options = {}) {
           }
         : null;
 
+  const DESK_URL_RAW = String(runtimeEnv.DESK_URL || "").trim().replace(/\/+$/, "");
+  const DESK_TOKEN = (() => {
+    const credDir = process.env.CREDENTIALS_DIRECTORY;
+    if (credDir) {
+      const p = path.join(credDir, "desk-token");
+      if (fs.existsSync(p)) return fs.readFileSync(p, "utf8").trim();
+    }
+    const tf = String(runtimeEnv.DESK_TOKEN_FILE || "").trim();
+    if (tf && fs.existsSync(tf)) return fs.readFileSync(tf, "utf8").trim();
+    return String(runtimeEnv.DESK_TOKEN || "").trim();
+  })();
+  const deskCall = (() => {
+    if (!DESK_URL_RAW || !DESK_TOKEN) return null;
+    let u;
+    try {
+      u = new URL(DESK_URL_RAW);
+    } catch {
+      throw new FatalConfigError(`Invalid DESK_URL: ${DESK_URL_RAW}`);
+    }
+    if (u.protocol !== "http:" || !isLoopbackHost(u.hostname)) {
+      throw new FatalConfigError(`DESK_URL must be loopback http:// (got ${DESK_URL_RAW})`);
+    }
+    return async (pathname, payload) => {
+      const resp = await fetch(`${DESK_URL_RAW}${pathname}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DESK_TOKEN}`,
+        },
+        body: JSON.stringify(payload || {}),
+        signal: AbortSignal.timeout(40_000),
+      });
+      const text = await resp.text();
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error(`desk-daemon returned non-JSON (HTTP ${resp.status})`);
+      }
+      if (!resp.ok && data?.ok !== false) {
+        return { ok: false, error: `desk-daemon HTTP ${resp.status}` };
+      }
+      return data;
+    };
+  })();
+  const saveDeskScreenshot = async (pngBase64) => {
+    const deskDir = await safeWsDir(path.join(WORKSPACE_DIR, "desk"));
+    const outPath = path.join(deskDir, "desk-latest.png");
+    const buf = Buffer.from(String(pngBase64 || ""), "base64");
+    if (buf.length < 8 || buf.length > 8 * 1024 * 1024) {
+      throw new Error("invalid screenshot size");
+    }
+    await fsp.writeFile(outPath, buf, { mode: 0o600 });
+    return outPath;
+  };
+
   const handleMcpToolCall = createMcpToolDispatcher({
     botName: BOT_NAME,
     activeTurns,
@@ -3210,6 +3266,8 @@ export async function createBotApp(options = {}) {
     appendHistory,
     stsMemePlugin,
     getUsageReport,
+    deskCall,
+    saveDeskScreenshot,
     consumeMidTurnMessages: (turn, turnId) => {
       if (!turn || turn.mode !== "answer" || !(turn.channels instanceof Map)) return [];
       const MAX_MID_TURN_MESSAGES = 5;

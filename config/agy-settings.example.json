@@ -25,7 +25,9 @@
       "mcp(qqbot/web_fetch)",
       "mcp(qqbot/sts_search_cards)",
       "mcp(qqbot/sts_send_card)",
-      "mcp(qqbot/qq_usage_report)"
+      "mcp(qqbot/qq_usage_report)",
+      "mcp(qqbot/desk_read)",
+      "mcp(qqbot/desk_control)"
     ],
     "deny": [
       "read_url(localhost)",

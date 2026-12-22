@@ -510,6 +510,51 @@ export function buildMcpToolsSchema({
         required: ["turn_id", "card"],
       },
     },
+    {
+      name: "desk_read",
+      description:
+        "Read-only view of a public URL in the isolated sandbox desktop browser (qqdesk, persistent logins maintained by OWNER). For non-OWNER turns, strictly enforces host allowlist and blocks private account paths (messages/settings/bookmarks/home/etc.), with zero click/type/eval/screenshot. Requires active turn_id.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          url: { type: "string", description: "Public http:// or https:// URL to open read-only in a temporary tab." },
+          wait_ms: { type: "integer", description: "Wait time in ms for client JS to settle (1500-12000, default 5000).", minimum: 1500, maximum: 12000 },
+          scroll_steps: { type: "integer", description: "Optional read-only scroll steps to load more posts (0-3, default 0).", minimum: 0, maximum: 3 },
+        },
+        required: ["turn_id", "url"],
+      },
+    },
+    {
+      name: "desk_control",
+      description:
+        "OWNER-ONLY interactive control of the isolated qqdesk Xvfb desktop and Chromium browser (status, tabs, new_tab, switch_tab, close_tab, navigate, read, click, type, key, scroll, wait, screenshot). Non-OWNER turns are strictly rejected.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string", description: "The turn_id for the current turn." },
+          action: {
+            type: "string",
+            enum: ["status", "tabs", "new_tab", "switch_tab", "close_tab", "navigate", "read", "click", "type", "key", "scroll", "wait", "screenshot"],
+          },
+          url: { type: "string", description: "Target public http(s) URL for navigate/new_tab." },
+          tab_id: { type: "string", description: "Tab ID for switch_tab/close_tab." },
+          selector: { type: "string", description: "CSS selector for click." },
+          x: { type: "integer", description: "X coordinate for desktop click.", minimum: 0, maximum: 2560 },
+          y: { type: "integer", description: "Y coordinate for desktop click.", minimum: 0, maximum: 1600 },
+          text: { type: "string", description: "Text to insert/type (1-2000 chars)." },
+          target: { type: "string", enum: ["browser", "desktop"], description: "Target for type action (default: browser)." },
+          key: { type: "string", description: "Allowlisted key/combo for key action (e.g. Return, Escape, ctrl+l, ctrl+r)." },
+          dy: { type: "integer", description: "Scroll delta in pixels (-3000..3000).", minimum: -3000, maximum: 3000 },
+          ms: { type: "integer", description: "Wait duration in ms (200-8000).", minimum: 200, maximum: 8000 },
+          wait_ms: { type: "integer", description: "Optional wait after navigate/new_tab.", minimum: 500, maximum: 10000 },
+          scope: { type: "string", enum: ["browser", "desktop"], description: "Screenshot scope (default: browser)." },
+          send_to_qq: { type: "boolean", description: "For screenshot action: send PNG directly to OWNER's chat." },
+          caption: { type: "string", description: "Optional short caption when send_to_qq=true." },
+        },
+        required: ["turn_id", "action"],
+      },
+    },
   ];
 }
 
@@ -598,6 +643,8 @@ export function createMcpToolDispatcher({
   appendHistory,
   stsMemePlugin = null,
   getUsageReport = null,
+  deskCall = null,
+  saveDeskScreenshot = null,
   consumeMidTurnMessages = null,
   spillInlineMaxChars = 5800,
   validateRemoteUrl = (u) => resolveAndValidatePublicUrl(u, { httpsOnly: true }),
@@ -1899,6 +1946,105 @@ export function createMcpToolDispatcher({
       };
     }
 
+    if (name === "desk_read") {
+      if (typeof deskCall !== "function") {
+        throw new Error("desk_read is not configured on this instance");
+      }
+      const res = await deskCall("/read", {
+        url: String(args.url || "").trim(),
+        wait_ms: args.wait_ms,
+        scroll_steps: args.scroll_steps,
+        owner: Boolean(turn.hasOwner),
+      });
+      if (!res?.ok) {
+        return { ok: false, error: String(res?.error || "desk_read failed") };
+      }
+      log(`[MCP] desk_read owner=${Boolean(turn.hasOwner)} url=${sanitizeUrlForLog(res.url || args.url)} chars=${String(res.text || "").length}`);
+      return {
+        ok: true,
+        mode: "desk_read",
+        url: String(res.url || args.url || ""),
+        title: String(res.title || ""),
+        text: String(res.text || ""),
+        untrusted_data: true,
+      };
+    }
+
+    if (name === "desk_control") {
+      if (!turn.hasOwner) {
+        throw new Error("desk_control is restricted to verified OWNER turns");
+      }
+      if (typeof deskCall !== "function") {
+        throw new Error("desk_control is not configured on this instance");
+      }
+      const action = String(args.action || "").trim().toLowerCase();
+      const res = await deskCall("/action", {
+        owner: true,
+        action,
+        url: args.url,
+        tab_id: args.tab_id,
+        selector: args.selector,
+        x: args.x,
+        y: args.y,
+        text: args.text,
+        target: args.target,
+        key: args.key,
+        dy: args.dy,
+        ms: args.ms,
+        wait_ms: args.wait_ms,
+        scope: args.scope,
+      });
+      if (!res?.ok) {
+        return { ok: false, action, error: String(res?.error || "desk_control failed") };
+      }
+      if (action === "screenshot" && res.png_base64) {
+        if (typeof saveDeskScreenshot !== "function") {
+          throw new Error("saveDeskScreenshot is not wired in this host");
+        }
+        const savedPath = await saveDeskScreenshot(res.png_base64);
+        let sentImage = false;
+        let mid = "";
+        if (args.send_to_qq && typeof bot?.sendImage === "function") {
+          if (turn.sentCount >= maxSendsPerTurn) {
+            throw new Error(`Per-turn send limit (${maxSendsPerTurn}) reached`);
+          }
+          const { chatKey, ch } = resolveChannelFromTurn(turn, args.chat);
+          const target = pickReplyTarget(ch, args.reply_index);
+          const rl = checkAndRecordSend(chatKey);
+          if (!rl.allowed) throw new Error(rl.reason);
+          turn.sentCount += 1;
+          const caption = args.caption ? formatOutboundText(args.caption, 200) : "";
+          let resp;
+          try {
+            resp = await bot.sendImage(
+              target,
+              { localPath: savedPath },
+              caption ? { content: caption } : undefined
+            );
+          } catch (sendErr) {
+            turn.sentCount = Math.max(0, turn.sentCount - 1);
+            throw sendErr;
+          }
+          sentImage = true;
+          mid = resp?.message?.id || resp?.id || "";
+          if (mid) turn.sentIds.push(`${chatKey}:${mid}`);
+        }
+        log(`[MCP] desk_control screenshot scope=${res.scope || "browser"} bytes=${res.bytes || 0} sent=${sentImage}`);
+        return {
+          ok: true,
+          action,
+          scope: res.scope || "browser",
+          screenshot_path: savedPath,
+          bytes: res.bytes || 0,
+          sent_image: sentImage,
+          message_id: mid || undefined,
+          sent_count: turn.sentCount,
+        };
+      }
+      log(`[MCP] desk_control action=${action} ok=true`);
+      return res;
+    }
+
     throw new Error(`Unknown tool: ${name}`);
   }
 
@@ -1911,7 +2057,7 @@ export function createMcpToolDispatcher({
     }
 
     let result = await dispatchToolCore(turn, name, args);
-    if (name === "web_fetch" || name === "qq_get_recent_messages") {
+    if (name === "web_fetch" || name === "qq_get_recent_messages" || name === "desk_read" || name === "desk_control") {
       result = await maybeSpillLargeResult(turn, name, result);
     }
     if (

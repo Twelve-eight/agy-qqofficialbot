@@ -8,6 +8,7 @@ import { createGroupRoleTracker, createGroupVoteManager } from "../src/group-vot
 import { createMcpToolDispatcher } from "../src/mcp-tools.mjs";
 import { patchProtectedMemoryFile, resolveWorkspaceFileStrict, writeProtectedMemoryFile } from "../src/storage-guards.mjs";
 import { createSsrfFilteringProxy } from "../src/web-fetch-js.mjs";
+import { isHostAllowedForRead, isPrivateReadPath } from "../src/desk-daemon.mjs";
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -591,5 +592,73 @@ test("SC7: createSsrfFilteringProxy rejects loopback, metadata, non-80/443, and 
     assert.equal(proxy.blockedHosts.length, 4);
   } finally {
     await proxy.close();
+  }
+});
+
+test("SC8: desk_read allowlist/private-path rules, OWNER-only desk_control, and workspace/desk exfil block", async () => {
+  assert.equal(isHostAllowedForRead("x.com", ["x.com", "*.github.com"]), true);
+  assert.equal(isHostAllowedForRead("api.github.com", ["x.com", "*.github.com"]), true);
+  assert.equal(isHostAllowedForRead("evil.com", ["x.com", "*.github.com"]), false);
+  assert.equal(isPrivateReadPath("/messages/123"), true);
+  assert.equal(isPrivateReadPath("/settings/account"), true);
+  assert.equal(isPrivateReadPath("/home"), true);
+  assert.equal(isPrivateReadPath("/OfficialLoganK"), false);
+
+  const wsDir = makeTempDir("qqbot-sc8-ws-");
+  const deskDir = path.join(wsDir, "desk");
+  fs.mkdirSync(deskDir, { recursive: true });
+  const deskFile = path.join(deskDir, "desk-latest.png");
+  fs.writeFileSync(deskFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  try {
+    assert.throws(
+      () =>
+        resolveWorkspaceFileStrict("desk/desk-latest.png", {
+          workspaceDir: wsDir,
+          workspaceRootReal: fs.realpathSync(wsDir),
+          blockPrivateWorkspaceFiles: true,
+        }),
+      /desk/
+    );
+    const seen = [];
+    const handler = createMcpToolDispatcher({
+      botName: "BotTest",
+      activeTurns: new Map([
+        ["t_grp", { mode: "answer", allowedTools: new Set(["desk_read", "desk_control"]), allowSend: true, hasOwner: false, defaultChatKey: "group:G", channels: new Map([["group:G", { kind: "group", replyTarget: { scope: "group", targetId: "G" } }]]), sentCount: 0, sentIds: [] }],
+        ["t_own", { mode: "answer", allowedTools: new Set(["desk_read", "desk_control"]), allowSend: true, hasOwner: true, defaultChatKey: "group:G", channels: new Map([["group:G", { kind: "group", replyTarget: { scope: "group", targetId: "G" } }]]), sentCount: 0, sentIds: [] }],
+      ]),
+      bot: makeFakeBot(),
+      historyMap: {},
+      checkAndRecordSend: () => ({ allowed: true }),
+      resolveWorkspaceFile: (p) => p,
+      writeMemoryFile: async () => ({}),
+      saveStickerFromFile: async () => ({}),
+      listStickers: () => ({}),
+      markStickerUsed: () => {},
+      handleWebFetch: async () => ({}),
+      generateExternalImage: async () => ({}),
+      extractRefIdxFromSendResp: () => "",
+      recordRefEntry: () => {},
+      appendHistory: async () => {},
+      deskCall: async (p, body) => {
+        seen.push({ p, body });
+        return { ok: true, url: body.url || "https://x.com/OfficialLoganK", title: "X", text: "hello" };
+      },
+      saveDeskScreenshot: async () => deskFile,
+      log() {},
+      logWarn() {},
+    });
+    await assert.rejects(
+      () => handler("desk_control", { turn_id: "t_grp", action: "click", x: 10, y: 10 }),
+      /OWNER/
+    );
+    assert.equal(seen.length, 0);
+    const grpRead = await handler("desk_read", { turn_id: "t_grp", url: "https://x.com/OfficialLoganK" });
+    assert.equal(grpRead.ok, true);
+    assert.equal(seen[0].body.owner, false);
+    const ownCtrl = await handler("desk_control", { turn_id: "t_own", action: "status" });
+    assert.equal(ownCtrl.ok, true);
+    assert.equal(seen[1].body.owner, true);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
