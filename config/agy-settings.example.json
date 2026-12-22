@@ -19,6 +19,7 @@
       "mcp(qqbot/qq_schedule_update)",
       "mcp(qqbot/qq_schedule_delete)",
       "mcp(qqbot/mw)",
+      "mcp(qqbot/mw_patch)",
       "mcp(qqbot/qq_save_sticker)",
       "mcp(qqbot/qq_list_stickers)",
       "mcp(qqbot/web_fetch)",

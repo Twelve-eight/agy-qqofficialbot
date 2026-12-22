@@ -267,13 +267,17 @@ export function resolveWorkspaceFileStrict(
   if (inActiveWs && blockPrivateWorkspaceFiles) {
     const base = path.basename(real).toLowerCase();
     const turnsReal = path.resolve(activeWsReal, ".turns");
+    const spillReal = path.resolve(activeWsReal, ".cache", "mcp-spill");
+    const notesReal = path.resolve(activeWsReal, "notes");
     if (
       base === "memory.md" ||
       base === "memory.md.bak" ||
       base === "people.md" ||
-      isPathInsideDir(real, turnsReal)
+      isPathInsideDir(real, turnsReal) ||
+      isPathInsideDir(real, spillReal) ||
+      isPathInsideDir(real, notesReal)
     ) {
-      throw new Error("Sending internal memory/people/turn files to QQ is not permitted");
+      throw new Error("Sending internal memory/people/notes/turn/spill files to QQ is not permitted");
     }
   }
 
@@ -340,6 +344,100 @@ export async function writeProtectedMemoryFile({
   const finalContent = provenance + cleanBody;
   await atomicWriteText(memoryFile, finalContent);
   return { ok: true, chars: finalContent.length, path: memoryFile, backup: prevContent ? backupFile : null };
+}
+
+const memoryPatchLocks = new Map();
+
+/**
+ * Incrementally patch protected memory.md (replace/append/delete) and reuse
+ * writeProtectedMemoryFile for uniform .bak backup, sanitization, maxChars, and shrink guard.
+ */
+export async function patchProtectedMemoryFile({
+  memoryFile,
+  ops,
+  maxChars = 30000,
+  confirmShrink = false,
+  sourceLabel = "",
+}) {
+  if (!Array.isArray(ops) || ops.length === 0 || ops.length > 20) {
+    throw new Error("ops must be a non-empty array of 1..20 memory patch operations");
+  }
+  const lockKey = path.resolve(memoryFile);
+  const prevLock = memoryPatchLocks.get(lockKey) || Promise.resolve();
+  let releaseLock;
+  const nextLock = new Promise((resolve) => {
+    releaseLock = resolve;
+  });
+  memoryPatchLocks.set(lockKey, prevLock.then(() => nextLock, () => nextLock));
+  await prevLock.catch(() => {});
+  try {
+    let prevContent = "";
+    try {
+      const st = await fsp.lstat(memoryFile);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refusing symlink or non-file memory target: ${memoryFile}`);
+      }
+      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      const fh = await fsp.open(memoryFile, flags);
+      try {
+        prevContent = await fh.readFile("utf8");
+      } finally {
+        await fh.close();
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    const stripProvenance = (s) => String(s || "").replace(/^<!--\s*memory-updated:.*?-->\r?\n?/i, "");
+    let body = stripProvenance(prevContent);
+
+    let applied = 0;
+    for (let i = 0; i < ops.length; i++) {
+      const item = ops[i];
+      if (!item || typeof item !== "object") {
+        throw new Error(`ops[${i}] must be an object`);
+      }
+      const op = String(item.op || "").trim().toLowerCase();
+      if (op === "append") {
+        const text = typeof item.text === "string" ? item.text : "";
+        if (!text.trim()) throw new Error(`ops[${i}] append text must be non-empty`);
+        body = body.length === 0 ? text : `${body.replace(/\s*$/, "")}\n${text}`;
+        applied += 1;
+        continue;
+      }
+      if (op === "replace" || op === "delete") {
+        const target = typeof item.target === "string" ? item.target : "";
+        if (!target) throw new Error(`ops[${i}] ${op} requires non-empty target`);
+        const replacement = op === "delete" ? "" : typeof item.replacement === "string" ? item.replacement : null;
+        if (replacement === null) throw new Error(`ops[${i}] replace requires string replacement`);
+        const parts = body.split(target);
+        const count = parts.length - 1;
+        if (count === 0) {
+          throw new Error(`ops[${i}] ${op} target not found in memory.md`);
+        }
+        if (count > 1 && !item.replace_all) {
+          throw new Error(`ops[${i}] ${op} target matched ${count} times; provide more context or set replace_all=true`);
+        }
+        body = item.replace_all ? parts.join(replacement) : `${parts[0]}${replacement}${parts.slice(1).join(target)}`;
+        applied += 1;
+        continue;
+      }
+      throw new Error(`ops[${i}] unsupported op "${op}" (allowed: replace, append, delete)`);
+    }
+
+    const res = await writeProtectedMemoryFile({
+      memoryFile,
+      content: body,
+      maxChars,
+      confirmShrink,
+      sourceLabel,
+    });
+    return { ...res, applied_ops: applied };
+  } finally {
+    releaseLock();
+    if (memoryPatchLocks.get(lockKey) === nextLock) {
+      memoryPatchLocks.delete(lockKey);
+    }
+  }
 }
 
 /**

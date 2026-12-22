@@ -177,9 +177,14 @@ export function createGroupRoleTracker({ stateFile = "", logger = console } = {}
       pruneMembers(grp);
       changed = true;
     }
-    const isSelfMatch = botSelfOpenId
-      ? uid === botSelfOpenId
-      : role !== "member" || (Array.isArray(data.admin_permissions) && data.admin_permissions.length > 0);
+    const sameIdFormat =
+      botSelfOpenId &&
+      ((/^\d+$/.test(botSelfOpenId) && /^\d+$/.test(uid)) ||
+        (!/^\d+$/.test(botSelfOpenId) && !/^\d+$/.test(uid)));
+    const isSelfMatch =
+      botSelfOpenId && sameIdFormat
+        ? uid === botSelfOpenId
+        : role !== "member" || (Array.isArray(data.admin_permissions) && data.admin_permissions.length > 0);
     if (Array.isArray(data.admin_permissions) && isSelfMatch) {
       const perms = {};
       for (const item of data.admin_permissions) {
@@ -540,11 +545,13 @@ export function createGroupVoteManager({
       recalled.add(item.messageId);
       try {
         const r = await recallFn(bot, vote.groupOpenId, item.messageId);
-        if (r && r.ok === false && r.reason !== "already_recalled_bot" && r.reason !== "already_recalled_other") {
-          failCount += 1;
-          logger.warn(`[GROUP_VOTE] recall process card failed vid=${vote.id} mid=${item.messageId.slice(-8)} reason=${r.reason} code=${r.code}`);
-        } else {
+        if (r && r.ok !== false) {
           okCount += 1;
+        } else if (r && (r.reason === "already_recalled_bot" || r.reason === "already_recalled_other")) {
+          okCount += 1;
+        } else {
+          failCount += 1;
+          logger.warn(`[GROUP_VOTE] recall process card failed vid=${vote.id} mid=${item.messageId.slice(-8)} reason=${r?.reason || "empty_response"} code=${r?.code ?? ""}`);
         }
       } catch (err) {
         failCount += 1;
@@ -775,26 +782,27 @@ export function createGroupVoteManager({
           updateState: false,
         });
         if (!sendRes.sent) return;
+        const postSendMs = nowFn();
         if (vote.status !== "open") {
           if (sendRes.messageId) {
-            recordCardHistory(vote, sendRes.messageId, nowMs);
-            await recallAllProcessCards(vote, nowMs);
+            recordCardHistory(vote, sendRes.messageId, postSendMs);
+            await recallAllProcessCards(vote, postSendMs);
           }
           return;
         }
         if (sendRes.messageId && isSafeMessageId(sendRes.messageId)) {
           vote.cardMessageId = sendRes.messageId;
-          vote.cardSentAt = nowMs;
+          vote.cardSentAt = postSendMs;
         }
-        if (prevMid && prevMid !== sendRes.messageId && nowMs - prevSentAt < 118 * 1000) {
+        if (prevMid && prevMid !== sendRes.messageId && postSendMs - prevSentAt < 118 * 1000) {
           try {
             const r = await recallFn(bot, vote.groupOpenId, prevMid);
             if (r && r.ok !== false) {
               if (!vote.recalledCardIds) vote.recalledCardIds = new Set();
               vote.recalledCardIds.add(prevMid);
-            } else if (r && r.reason !== "already_recalled_bot" && r.reason !== "already_recalled_other") {
-              logger.warn(`[GROUP_VOTE] refresh recall prev card failed vid=${vote.id} reason=${r.reason} code=${r.code}; pausing card replacement to avoid spam`);
-              if (r.reason !== "expired_2min") vote.cardRecallBroken = true;
+            } else if (!r || (r.reason !== "already_recalled_bot" && r.reason !== "already_recalled_other")) {
+              logger.warn(`[GROUP_VOTE] refresh recall prev card failed vid=${vote.id} reason=${r?.reason || "empty_response"} code=${r?.code ?? ""}; pausing card replacement to avoid spam`);
+              if (r?.reason !== "expired_2min") vote.cardRecallBroken = true;
             }
           } catch (err) {
             logger.warn(`[GROUP_VOTE] refresh recall prev card threw vid=${vote.id}; pausing card replacement to avoid spam:`, err?.message || err);
@@ -1409,9 +1417,15 @@ export function createGroupVoteManager({
       }
 
       // sub === "mute"
-      const mentionTarget = (Array.isArray(msg.mentions) ? msg.mentions : Array.isArray(msg?.raw?.mentions) ? msg.raw.mentions : []).find(
+      const rawMentions = Array.isArray(msg.mentions) ? msg.mentions : Array.isArray(msg?.raw?.mentions) ? msg.raw.mentions : [];
+      const explicitOtherBot = rawMentions.find((u) => u && !u.is_you && u.bot);
+      const mentionTarget = rawMentions.find(
         (u) => u && !u.is_you && !u.bot && isSafeOpenId(u.member_openid || u.id)
       );
+      if (!mentionTarget && explicitOtherBot) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "无法对机器人发起禁言投票。");
+        return true;
+      }
       let targetOpenId = "";
       let targetName = "";
       let targetRole = "";

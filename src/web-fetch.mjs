@@ -365,16 +365,18 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
     });
     const ct = (res.contentType || "").toLowerCase();
 
+    const hasNullByte = !ct && res.bodyBuf.subarray(0, 512).includes(0);
     const isTextLike =
-      !ct ||
-      ct.startsWith("text/") ||
-      ct.includes("json") ||
-      ct.includes("xml") ||
-      ct.includes("javascript") ||
-      ct.includes("ecmascript") ||
-      ct.includes("yaml") ||
-      ct.includes("markdown") ||
-      ct.includes("x-www-form-urlencoded");
+      !hasNullByte &&
+      (!ct ||
+        ct.startsWith("text/") ||
+        ct.includes("json") ||
+        ct.includes("xml") ||
+        ct.includes("javascript") ||
+        ct.includes("ecmascript") ||
+        ct.includes("yaml") ||
+        ct.includes("markdown") ||
+        ct.includes("x-www-form-urlencoded"));
 
     if (!isTextLike) {
       return {
@@ -403,7 +405,7 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
       const combined = headerParts.length > 0 ? `${headerParts.join("\n")}\n\n${text}` : text;
       const truncated = combined.length > maxChars;
       return {
-        ok: res.truncatedBySize || (res.status >= 200 && res.status < 400),
+        ok: res.status >= 200 && res.status < 400,
         mode: "html_text",
         final_url: res.finalUrl,
         status: res.status,
@@ -419,7 +421,7 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
 
     const truncated = rawText.length > maxChars;
     return {
-      ok: res.truncatedBySize || (res.status >= 200 && res.status < 400),
+      ok: res.status >= 200 && res.status < 400,
       mode: "raw_text",
       final_url: res.finalUrl,
       status: res.status,

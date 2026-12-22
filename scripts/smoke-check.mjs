@@ -29,6 +29,9 @@ for (const rel of [
   "src/mcp-server.mjs",
   "src/mcp-tools.mjs",
   "src/web-fetch.mjs",
+  "src/qq-admin-api.mjs",
+  "src/group-vote.mjs",
+  "src/scheduler.mjs",
   "src/bot.mjs",
   "src/plugins/sts-meme/defaults.mjs",
   "src/plugins/sts-meme/catalog.mjs",
@@ -39,9 +42,14 @@ for (const rel of [
   "scripts/smoke-check.mjs",
   "scripts/sandbox-probe.mjs",
   "scripts/build-sts-cards.mjs",
+  "scripts/sync-qq-panels.mjs",
   "tests/security-behavior.test.mjs",
   "tests/bot-integration.test.mjs",
   "tests/sts-meme.test.mjs",
+  "tests/group-vote.test.mjs",
+  "tests/scheduler-proactive.test.mjs",
+  "tests/steer-keepalive.test.mjs",
+  "tests/w28-reliability.test.mjs",
 ]) {
   const syn = spawnSync(process.execPath, ["--check", path.join(ROOT, rel)], { encoding: "utf8" });
   check(`node --check ${rel}`, syn.status === 0, (syn.stderr || "").trim());
@@ -183,6 +191,9 @@ for (const rel of [
   "src/mcp-server.mjs",
   "src/mcp-tools.mjs",
   "src/web-fetch.mjs",
+  "src/qq-admin-api.mjs",
+  "src/group-vote.mjs",
+  "src/scheduler.mjs",
   "src/plugins/sts-meme/defaults.mjs",
   "src/plugins/sts-meme/catalog.mjs",
   "src/plugins/sts-meme/store.mjs",
@@ -200,9 +211,14 @@ for (const rel of [
   "scripts/sandbox-probe.mjs",
   "scripts/build-sts-cards.mjs",
   "scripts/sts-card-renderer.html",
+  "scripts/sync-qq-panels.mjs",
   "tests/security-behavior.test.mjs",
   "tests/bot-integration.test.mjs",
   "tests/sts-meme.test.mjs",
+  "tests/group-vote.test.mjs",
+  "tests/scheduler-proactive.test.mjs",
+  "tests/steer-keepalive.test.mjs",
+  "tests/w28-reliability.test.mjs",
 ]) {
   check(`file exists: ${rel}`, fs.existsSync(path.join(ROOT, rel)));
 }

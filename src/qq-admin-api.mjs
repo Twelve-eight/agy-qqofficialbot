@@ -325,6 +325,9 @@ export async function syncPanelIdempotent(
     const wantedIds = (scope === "group" ? groupOpenIds : scope === "c2c" ? userOpenIds : [])
       .map((x) => String(x || "").trim())
       .filter(Boolean);
+    if (targetType === "specific" && wantedIds.length > 20) {
+      throw new Error(`Panel target list exceeds QQ API limit (got ${wantedIds.length}, max 20)`);
+    }
     const addTargets = targetType === "specific" && wantedIds.length > 0 && (scope === "group" || scope === "c2c");
     const plan = {
       action: "update",

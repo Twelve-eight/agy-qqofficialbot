@@ -1729,6 +1729,7 @@ export const REGISTERED_QQBOT_MCP_TOOLS = Object.freeze([
   "qq_save_sticker",
   "qq_list_stickers",
   "mw",
+  "mw_patch",
   "web_fetch",
   "sts_search_cards",
   "sts_send_card",

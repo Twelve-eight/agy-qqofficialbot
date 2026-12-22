@@ -957,8 +957,8 @@ test("GOV8: qq_send_text uses plain msg_type=0 unless markdown syntax, explicit 
     id: turnId,
     defaultChatKey: "group:GRP_TEST_08",
     channels: new Map([
-      ["group:GRP_TEST_08", { kind: "group", groupId: "GRP_TEST_08", replyTargets: [{ scope: "group", targetId: "GRP_TEST_08", msgId: "m_cmd" }] }],
-      ["group:GRP_TEST_08B", { kind: "group", groupId: "GRP_TEST_08B", replyTargets: [{ scope: "group", targetId: "GRP_TEST_08B", msgId: "m_cmd2" }] }],
+      ["group:GRP_TEST_08", { kind: "group", groupId: "GRP_TEST_08", replyTarget: { scope: "group", targetId: "GRP_TEST_08", msgId: "m_cmd" } }],
+      ["group:GRP_TEST_08B", { kind: "group", groupId: "GRP_TEST_08B", replyTarget: { scope: "group", targetId: "GRP_TEST_08B", msgId: "m_cmd2" } }],
     ]),
     allowedTools: new Set(["qq_send_text"]),
     allowOutboundSend: true,
@@ -1074,7 +1074,7 @@ test("GOV9: qq_usage_report enforces OWNER-only fail-closed gate and sends rende
     app.activeTurns.set("t_non_owner", {
       id: "t_non_owner",
       defaultChatKey: "group:GRP_TEST_09",
-      channels: new Map([["group:GRP_TEST_09", { kind: "group", groupId: "GRP_TEST_09", replyTargets: [{ scope: "group", targetId: "GRP_TEST_09", msgId: "m1" }] }]]),
+      channels: new Map([["group:GRP_TEST_09", { kind: "group", groupId: "GRP_TEST_09", replyTarget: { scope: "group", targetId: "GRP_TEST_09", msgId: "m1" } }]]),
       allowedTools: new Set(["qq_usage_report"]),
       allowOutboundSend: true,
       allowSend: true,
@@ -1090,7 +1090,7 @@ test("GOV9: qq_usage_report enforces OWNER-only fail-closed gate and sends rende
     app.activeTurns.set("t_owner", {
       id: "t_owner",
       defaultChatKey: "group:GRP_TEST_09",
-      channels: new Map([["group:GRP_TEST_09", { kind: "group", groupId: "GRP_TEST_09", replyTargets: [{ scope: "group", targetId: "GRP_TEST_09", msgId: "m2" }] }]]),
+      channels: new Map([["group:GRP_TEST_09", { kind: "group", groupId: "GRP_TEST_09", replyTarget: { scope: "group", targetId: "GRP_TEST_09", msgId: "m2" } }]]),
       allowedTools: new Set(["qq_usage_report"]),
       allowOutboundSend: true,
       allowSend: true,
