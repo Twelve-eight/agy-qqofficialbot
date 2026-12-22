@@ -463,7 +463,11 @@ export function createGroupVoteManager({
       ...buildBallotOverviewLines(vote, { anonymous, markdown: false, compact: vote.status === "open" }),
     ];
     if (vote.status === "open") {
-      lines.push(`投票方式：点击下方按钮（不可更改），或发 /vote yes ${vote.id} · /vote no ${vote.id}`);
+      lines.push(
+        anonymous
+          ? "投票方式：匿名模式，请点击下方静默按钮投票（不可更改）"
+          : `投票方式：点击下方按钮引用本卡片发出投票（不可更改），或发 /vote yes ${vote.id} · /vote no ${vote.id}`
+      );
     }
     return lines;
   }
@@ -495,7 +499,11 @@ export function createGroupVoteManager({
       ...buildBallotOverviewLines(vote, { anonymous, markdown: true, compact: vote.status === "open" }),
     ];
     if (vote.status === "open") {
-      mdLines.push(`> 点击下方按钮投票（不可更改），或发 /vote yes ${vote.id} · /vote no ${vote.id}`);
+      mdLines.push(
+        anonymous
+          ? "> 匿名模式：请点击下方静默按钮投票（不可更改）"
+          : `> 点击下方按钮引用本卡片发出投票（不可更改），或发 /vote yes ${vote.id} · /vote no ${vote.id}`
+      );
     }
     return mdLines.join("\n");
   }
@@ -659,7 +667,6 @@ export function createGroupVoteManager({
       reason: "expired",
     });
     logger.log(`[GROUP_VOTE] EXPIRED vid=${vote.id} group=${vote.groupOpenId} yes=${vote.yesVoters.size} no=${vote.noVoters.size}`);
-    await recallAllProcessCards(vote, nowMs);
     if (vote.lastReplyTarget) {
       await sendVoteReport(vote.lastReplyTarget, vote, nowMs);
     }
@@ -692,7 +699,8 @@ export function createGroupVoteManager({
       vote.status === "open" &&
       interactionEnabled &&
       nowMs >= keyboardDisabledUntil;
-    const keyboard = tryKeyboard ? buildVoteInlineKeyboard(vote.id, { includeCancel: true }) : null;
+    const anonymous = Boolean(getGroupConfig(vote.groupOpenId).anonymous);
+    const keyboard = tryKeyboard ? buildVoteInlineKeyboard(vote.id, { includeCancel: true, anonymous }) : null;
     const mdText = renderVoteCard(vote, { markdown: true, nowMs });
     const plainText = renderVoteCard(vote, { markdown: false, nowMs });
 
@@ -860,7 +868,6 @@ export function createGroupVoteManager({
           reason: res.ok ? "ok" : res.reason,
         });
         logger.log(`[GROUP_VOTE] PASSED recall vid=${vote.id} group=${vote.groupOpenId} ok=${res.ok} reason=${res.reason || "ok"}`);
-        await recallAllProcessCards(vote, nowMs);
         await sendVoteReport(replyTarget, vote, nowMs);
         return res;
       }
@@ -885,7 +892,6 @@ export function createGroupVoteManager({
         reason: res.ok ? "ok" : res.reason,
       });
       logger.log(`[GROUP_VOTE] PASSED mute vid=${vote.id} group=${vote.groupOpenId} dur=${vote.muteDurationSec}s ok=${res.ok} reason=${res.reason || "ok"}`);
-      await recallAllProcessCards(vote, nowMs);
       await sendVoteReport(replyTarget, vote, nowMs);
       return res;
     } catch (err) {
@@ -901,7 +907,6 @@ export function createGroupVoteManager({
         reason: "exception",
       });
       logger.warn(`[GROUP_VOTE] executePassedVote exception vid=${vote.id}:`, err?.message || err);
-      await recallAllProcessCards(vote, nowMs);
       await sendVoteReport(replyTarget, vote, nowMs);
       return { ok: false, reason: "exception", message: String(err?.message || err) };
     } finally {
@@ -920,7 +925,6 @@ export function createGroupVoteManager({
       vote.status = "cancelled";
       vote.statusLabel = "因本群关闭投票功能而中止";
       activeVotes.delete(vote.id);
-      await recallAllProcessCards(vote);
       return { ok: false, ackCode: 1, message: "本群风纪投票已关闭，当前投票已中止。" };
     }
     const nowMs = nowFn();
@@ -975,9 +979,7 @@ export function createGroupVoteManager({
     }
 
     if (typeof onAck === "function") await onAck(0);
-    // Coalesce burst clicks within refreshDebounceMs while still resetting the deadline immediately
-    const immediate = scheduleCardRefresh(vote, replyTarget);
-    if (immediate) await immediate;
+    // Single start-card + final-report mode: do not send/recall replacement process cards on each ballot.
     return { ok: true, ackCode: 0, acked: Boolean(onAck), executed: false, vote };
   }
 
@@ -1013,7 +1015,6 @@ export function createGroupVoteManager({
       targetAction: vote.action,
       ok: true,
     });
-    await recallAllProcessCards(vote, nowMs);
     await sendVoteReport(replyTarget, vote, nowMs);
     return { ok: true, ackCode: 0, acked: Boolean(onAck), vote };
   }
@@ -1141,7 +1142,6 @@ export function createGroupVoteManager({
             vote.statusLabel = "因关闭投票功能而终止";
             activeVotes.delete(id);
             pushAudit({ vid: id, groupOpenId: groupId, action: "cancel_off", targetAction: vote.action, ok: true });
-            void recallAllProcessCards(vote);
             closed += 1;
           }
         }
@@ -1206,7 +1206,7 @@ export function createGroupVoteManager({
       if (key === "vote-sec") {
         const sec = parseDurationToSec(valRaw, { bareUnit: "s", min: 30, max: 118 });
         if (sec === null) {
-          await sendPlainNotice(msg.replyTarget, chatKey, "用法：/vote config vote-sec <30-118>（禁言投票每票重置的空闲期限，默认 110 秒 / 1 分 50 秒，<=118s 确保旧卡可撤回）");
+          await sendPlainNotice(msg.replyTarget, chatKey, "用法：/vote config vote-sec <30-118>（禁言投票每票重置的空闲期限，默认 110 秒 / 1 分 50 秒）");
           return true;
         }
         updateGroupConfig(groupId, { muteVoteDurationSec: sec });

@@ -88,20 +88,41 @@ function makeFakeBot() {
   return { bot, calls };
 }
 
-test("GOV1: buildSafeInlineKeyboard blocks forged vote: buttons; buildVoteInlineKeyboard stays <=64B", () => {
+test("GOV1: buildSafeInlineKeyboard blocks forged vote: buttons; buildVoteInlineKeyboard uses type:2 reply+enter (anon falls back to type:1) <=64B", () => {
   assert.throws(
     () => buildSafeInlineKeyboard([{ label: "赞成", callback_data: "vote:y:v1a" }]),
     /reserved for internal group-vote/
   );
+  // Default (non-anonymous): Option A -> type:2 reply+enter commands, cancel keeps type:1 modal
   const kb = buildVoteInlineKeyboard("v12ab");
   const btns = kb.content.rows[0].buttons;
   assert.equal(btns.length, 3);
   for (const b of btns) {
     assert.ok(Buffer.byteLength(b.action.data, "utf8") <= 64);
-    assert.match(b.action.data, /^vote:[ynx]:v12ab$/);
   }
+  assert.equal(btns[0].action.type, 2);
+  assert.equal(btns[0].action.data, "/vote yes v12ab");
+  assert.equal(btns[0].action.reply, true);
+  assert.equal(btns[0].action.enter, true);
+  assert.equal(btns[1].action.type, 2);
+  assert.equal(btns[1].action.data, "/vote no v12ab");
+  assert.equal(btns[1].action.reply, true);
+  assert.equal(btns[1].action.enter, true);
+  assert.equal(btns[2].action.type, 1);
+  assert.equal(btns[2].action.data, "vote:x:v12ab");
   assert.equal(btns[2].action.permission.type, 2);
   assert.ok(btns[2].action.modal?.content);
+
+  // Anonymous fallback: Option B -> silent type:1 callbacks (no public reply leak)
+  const kbAnon = buildVoteInlineKeyboard("v12ab", { anonymous: true });
+  const anonBtns = kbAnon.content.rows[0].buttons;
+  assert.equal(anonBtns[0].action.type, 1);
+  assert.equal(anonBtns[0].action.data, "vote:y:v12ab");
+  assert.equal(anonBtns[1].action.type, 1);
+  assert.equal(anonBtns[1].action.data, "vote:n:v12ab");
+  assert.equal(anonBtns[2].action.type, 1);
+  assert.equal(anonBtns[2].action.data, "vote:x:v12ab");
+
   assert.throws(() => buildVoteInlineKeyboard("bad:id!"), /Invalid vote id/);
 });
 
@@ -735,7 +756,7 @@ test("GOV5: uppercase vote:Y/N, expired admin cache TTL, /vote off abort, 429 sh
   }
 });
 
-test("GOV6: process cards auto-recall on end, final report lists order/times, anon toggle, and vote-sec 30..118", async () => {
+test("GOV6: single start card kept (not recalled), zero mid-vote replacement cards, final report lists order/times, anon falls back to type:1", async () => {
   const tmpDir = await makeTempDir("agy-gov6-");
   try {
     let nowMs = 1_700_000_000_000;
@@ -788,9 +809,13 @@ test("GOV6: process cards auto-recall on end, final report lists order/times, an
     });
     const vid1 = calls.md.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
     const card1Id = calls.md.at(-1).id;
+    assert.equal(calls.md.at(-1).opts.keyboard.content.rows[0].buttons[0].action.type, 2);
+    assert.equal(calls.md.at(-1).opts.keyboard.content.rows[0].buttons[0].action.reply, true);
+    assert.equal(calls.md.at(-1).opts.keyboard.content.rows[0].buttons[0].action.enter, true);
+    const mdStartCount = calls.md.length;
     nowMs += 4000;
     await voteMgr.handleVoteCallback({ rawData: `vote:n:${vid1}`, groupId: "GRP_6", senderId: "VOTER_B", isOwner: false, replyTarget: mkMsg("VOTER_B", "member").replyTarget });
-    const card2Id = calls.md.at(-1).id;
+    assert.equal(calls.md.length, mdStartCount, "no replacement process card should be sent on vote");
     nowMs += 4000;
     await voteMgr.handleVoteCallback({ rawData: `vote:y:${vid1}`, groupId: "GRP_6", senderId: "VOTER_C", isOwner: false, replyTarget: mkMsg("VOTER_C", "member").replyTarget });
     nowMs += 1000;
@@ -799,8 +824,8 @@ test("GOV6: process cards auto-recall on end, final report lists order/times, an
     nowMs += 1000;
     await voteMgr.handleVoteCallback({ rawData: `vote:y:${vid1}`, groupId: "GRP_6", senderId: "VOTER_E", isOwner: false, replyTarget: mkMsg("VOTER_E", "member").replyTarget });
 
-    assert.ok(recalledMids.includes(card1Id), "initial process card must be recalled");
-    assert.ok(recalledMids.includes(card2Id), "refreshed process card must be recalled");
+    assert.equal(calls.md.length, mdStartCount + 1, "bot must send strictly 1 start card + 1 final report");
+    assert.ok(!recalledMids.includes(card1Id), "start card must be kept (not recalled)");
     const report1 = calls.md.at(-1).content;
     assert.ok(report1.includes("【群风纪投票报告"));
     assert.ok(report1.includes("发起人甲"));
@@ -822,6 +847,7 @@ test("GOV6: process cards auto-recall on end, final report lists order/times, an
       isOwner: false,
     });
     const vid2 = calls.md.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
+    assert.equal(calls.md.at(-1).opts.keyboard.content.rows[0].buttons[0].action.type, 1, "anonymous mode must fall back to silent type:1 buttons");
     const cancelRes = await voteMgr.handleVoteCallback({ rawData: `vote:x:${vid2}`, groupId: "GRP_6", senderId: "ADMIN_6", isOwner: false, replyTarget: mkMsg("ADMIN_6", "admin").replyTarget });
     const report2 = calls.md.at(-1).content;
     assert.equal(cancelRes.ackCode, 0, `cancel failed: ${JSON.stringify(cancelRes)}`);
@@ -896,7 +922,7 @@ test("GOV7: hybrid rolling 110s deadline + 10m hard cap, 112s fixed recall cutof
     const selfNo = await voteMgr.handleVoteCallback({ rawData: `vote:n:${vid}`, groupId: "GRP_7", senderId: "TGT_7", isOwner: false, replyTarget: mkMsg("TGT_7", "member").replyTarget });
     assert.equal(selfNo.ackCode, 0);
 
-    // Burst 7 more votes within milliseconds -> debounced into a SINGLE refresh send, AND >8 ballots fold timeline
+    // Burst 7 more votes -> zero mid-vote replacement cards, rolling deadline clamped to 10m hard cap
     const burst = [
       ["V_01", "y"], ["V_02", "n"], ["V_03", "y"], ["V_04", "n"],
       ["V_05", "y"], ["V_06", "n"], ["V_07", "n"],
@@ -905,16 +931,15 @@ test("GOV7: hybrid rolling 110s deadline + 10m hard cap, 112s fixed recall cutof
       nowMs += 80_000; // also test rolling reset clamped by 10m hard cap (9 * 80s > 600s)
       await voteMgr.handleVoteCallback({ rawData: `vote:${choice}:${vid}`, groupId: "GRP_7", senderId: uid, isOwner: false, replyTarget: mkMsg(uid, "member").replyTarget });
     }
-    assert.equal(calls.md.length, mdBeforeBurst, "burst clicks must not send immediate cards before debounce");
+    assert.equal(calls.md.length, mdBeforeBurst, "no mid-vote replacement cards during burst");
     await new Promise((r) => setTimeout(r, 70));
-    assert.equal(calls.md.length, mdBeforeBurst + 1, "burst clicks must coalesce into 1 refreshed card");
-    const liveCard = calls.md.at(-1).content;
-    assert.ok(liveCard.includes("已折叠更早 4 条，最近 5 条"), `expected folded live timeline, got:\n${liveCard}`);
-    assert.ok(liveCard.includes("新票重置 1 分 50 秒，上限 10 分钟"), `expected rolling+cap hint, got:\n${liveCard}`);
-    // Verify total hard cap = 600s from t0 (nowMs is t0 + 560s -> remSec must be 40s, NOT 110s)
-    assert.ok(liveCard.includes("剩余 40s"), `expected hard-cap remaining 40s, got:\n${liveCard}`);
+    assert.equal(calls.md.length, mdBeforeBurst, "still no replacement card after debounce window");
+    // Verify total hard cap = 600s from t0 (nowMs is t0 + 560s -> /vote list must show 剩余 40s, NOT 110s)
+    await voteMgr.handleCommand({ rawText: "/vote list", chatKey: "group:GRP_7", groupId: "GRP_7", msg: mkMsg("ADMIN_7", "admin"), person: { id: "p0", name: "管理" }, primarySenderId: "ADMIN_7", isOwner: false });
+    assert.ok(calls.text.at(-1).text.includes("剩余 40s"), `expected hard-cap remaining 40s in /vote list, got:\n${calls.text.at(-1).text}`);
     const cancelRes = await voteMgr.handleVoteCallback({ rawData: `vote:x:${vid}`, groupId: "GRP_7", senderId: "ADMIN_7", isOwner: false, replyTarget: mkMsg("ADMIN_7", "admin").replyTarget });
     assert.equal(cancelRes.ackCode, 0);
+    assert.equal(calls.md.length, mdBeforeBurst + 1, "strictly 1 start card + 1 final report");
     // Final report MUST keep full timeline (unfolded, 9 entries)
     const finalReport = calls.md.at(-1).content;
     assert.ok(!finalReport.includes("已折叠"));
@@ -1185,18 +1210,12 @@ test("GOV10: real QQ ROBOT1.0_...!! (>128 chars) message IDs pass validation, re
     assert.equal(voteMgr.getActiveVoteCount(), 1);
     const vid = calls.md.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
 
-    // Vote 2 succeeds and recalls realMid1 (with !! and >128 chars!)
+    // Additional ballots send NO replacement cards and trigger NO card recalls
     await voteMgr.handleVoteCallback({ rawData: `vote:y:${vid}`, groupId: "GRP_10", senderId: "VOTER_2", isOwner: false, replyTarget: mkMsg("VOTER_2", "member").replyTarget });
-    assert.equal(recalled[0], realMid1);
-    assert.equal(calls.md.length, 2);
-
-    // Vote 3 fails recall -> triggers anti-spam brake so Vote 4 does NOT post another card!
-    failRecall = true;
     await voteMgr.handleVoteCallback({ rawData: `vote:y:${vid}`, groupId: "GRP_10", senderId: "VOTER_3", isOwner: false, replyTarget: mkMsg("VOTER_3", "member").replyTarget });
-    assert.equal(recalled[1], realMid2);
-    assert.equal(calls.md.length, 3);
     await voteMgr.handleVoteCallback({ rawData: `vote:y:${vid}`, groupId: "GRP_10", senderId: "VOTER_4", isOwner: false, replyTarget: mkMsg("VOTER_4", "member").replyTarget });
-    assert.equal(calls.md.length, 3, "recall failure brake must stop spamming new cards");
+    assert.equal(calls.md.length, 1, "start card only — zero mid-vote replacement cards");
+    assert.equal(recalled.length, 0, "no process card recalls");
 
     // Quoted /vote recall accepts realMid1 (>128 chars + !!)
     await voteMgr.handleCommand({

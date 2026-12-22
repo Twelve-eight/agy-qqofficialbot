@@ -929,33 +929,60 @@ export const SAFE_VOTE_ID_RE = /^[a-z0-9]{2,12}$/i;
  * Dedicated internal inline-keyboard builder for 0-token group moderation votes.
  * Kept strictly separate from `buildSafeInlineKeyboard` so LLM `qq_send_text` can never forge `vote:` buttons.
  */
-export function buildVoteInlineKeyboard(voteId, { includeCancel = true } = {}) {
+export function buildVoteInlineKeyboard(voteId, { includeCancel = true, anonymous = false } = {}) {
   const vid = String(voteId || "").trim();
   if (!SAFE_VOTE_ID_RE.test(vid)) {
     throw new Error(`Invalid vote id for keyboard: ${vid}`);
   }
-  const buttons = [
-    {
-      id: `vote_y_${vid}`,
-      render_data: { label: "赞成", visited_label: "已赞成", style: 1 },
-      action: {
-        type: 1,
-        permission: { type: 2 },
-        data: `vote:y:${vid}`,
-        unsupport_tips: "当前版本暂不支持按钮，请发 /vote yes " + vid,
-      },
-    },
-    {
-      id: `vote_n_${vid}`,
-      render_data: { label: "反对", visited_label: "已反对", style: 0 },
-      action: {
-        type: 1,
-        permission: { type: 2 },
-        data: `vote:n:${vid}`,
-        unsupport_tips: "当前版本暂不支持按钮，请发 /vote no " + vid,
-      },
-    },
-  ];
+  const buttons = anonymous
+    ? [
+        {
+          id: `vote_y_${vid}`,
+          render_data: { label: "赞成", visited_label: "已赞成", style: 1 },
+          action: {
+            type: 1,
+            permission: { type: 2 },
+            data: `vote:y:${vid}`,
+            unsupport_tips: "当前版本暂不支持按钮，请发 /vote yes " + vid,
+          },
+        },
+        {
+          id: `vote_n_${vid}`,
+          render_data: { label: "反对", visited_label: "已反对", style: 0 },
+          action: {
+            type: 1,
+            permission: { type: 2 },
+            data: `vote:n:${vid}`,
+            unsupport_tips: "当前版本暂不支持按钮，请发 /vote no " + vid,
+          },
+        },
+      ]
+    : [
+        {
+          id: `vote_y_${vid}`,
+          render_data: { label: "赞成", visited_label: "已赞成", style: 1 },
+          action: {
+            type: 2,
+            permission: { type: 2 },
+            data: `/vote yes ${vid}`,
+            reply: true,
+            enter: true,
+            unsupport_tips: "当前版本暂不支持按钮，请发 /vote yes " + vid,
+          },
+        },
+        {
+          id: `vote_n_${vid}`,
+          render_data: { label: "反对", visited_label: "已反对", style: 0 },
+          action: {
+            type: 2,
+            permission: { type: 2 },
+            data: `/vote no ${vid}`,
+            reply: true,
+            enter: true,
+            unsupport_tips: "当前版本暂不支持按钮，请发 /vote no " + vid,
+          },
+        },
+      ];
   if (includeCancel) {
     buttons.push({
       id: `vote_x_${vid}`,
