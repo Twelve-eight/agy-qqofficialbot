@@ -21,9 +21,28 @@ const CHROMIUM_CANDIDATES = [
   "/usr/bin/google-chrome-stable",
 ];
 
-let activeRender = false;
-let waitingRenders = 0;
+let pendingRenders = 0;
 let renderChain = Promise.resolve();
+const MAX_BLOCKED_HOST_SAMPLES = 200;
+
+function trimTrailingIncompleteUtf8(buf) {
+  if (!buf || buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && cont < 3 && (buf[i] & 0xc0) === 0x80) {
+    cont += 1;
+    i -= 1;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i];
+  let expected = 1;
+  if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else if (lead >= 0x80) return buf.subarray(0, i);
+  const actual = buf.length - i;
+  return actual < expected ? buf.subarray(0, i) : buf;
+}
 
 export function findChromiumBinary(explicitBin = "") {
   const candidate = String(explicitBin || process.env.WEB_FETCH_CHROMIUM_BIN || "").trim();
@@ -86,7 +105,14 @@ function killGroup(child, sig = "SIGTERM") {
 export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolveAndValidatePublicUrl } = {}) {
   const upstream = parseUpstreamProxy(upstreamProxy);
   const blockedHosts = [];
+  let blockedCount = 0;
   const openSockets = new Set();
+
+  const recordBlocked = (entry) => {
+    blockedCount += 1;
+    if (blockedHosts.length >= MAX_BLOCKED_HOST_SAMPLES) blockedHosts.shift();
+    blockedHosts.push(String(entry || "").slice(0, 120));
+  };
 
   const trackSocket = (sock) => {
     openSockets.add(sock);
@@ -107,7 +133,7 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
       }
       target = await resolver(parsed.toString());
     } catch (err) {
-      blockedHosts.push(String(req.url || "").slice(0, 120));
+      recordBlocked(req.url);
       res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
       res.end(`SSRF blocked: ${err?.message || "forbidden"}`);
       return;
@@ -118,6 +144,7 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
     delete headers["proxy-authorization"];
     if (upstream) {
       if (upstream.authHeader) headers["proxy-authorization"] = upstream.authHeader;
+      // Note: upstream proxy resolves hostname itself (needed for virtual hosts/HTTP forwarding).
       const outReq = http.request(
         {
           host: upstream.host,
@@ -132,9 +159,14 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
           outRes.pipe(res);
         }
       );
+      outReq.on("timeout", () => outReq.destroy(new Error("upstream proxy timeout")));
+      req.on("aborted", () => outReq.destroy());
+      res.on("close", () => {
+        if (!res.writableEnded) outReq.destroy();
+      });
       outReq.on("error", () => {
         if (!res.headersSent) res.writeHead(502);
-        res.end("upstream proxy error");
+        if (!res.writableEnded) res.end("upstream proxy error");
       });
       req.pipe(outReq);
       return;
@@ -155,9 +187,14 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
         outRes.pipe(res);
       }
     );
+    outReq.on("timeout", () => outReq.destroy(new Error("upstream timeout")));
+    req.on("aborted", () => outReq.destroy());
+    res.on("close", () => {
+      if (!res.writableEnded) outReq.destroy();
+    });
     outReq.on("error", () => {
       if (!res.headersSent) res.writeHead(502);
-      res.end("upstream error");
+      if (!res.writableEnded) res.end("upstream error");
     });
     req.pipe(outReq);
   });
@@ -174,7 +211,7 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
     const rawHost = match[1].replace(/^\[|\]$/g, "");
     const port = Number(match[2]);
     if (port !== 443 && port !== 80) {
-      blockedHosts.push(rawTarget.slice(0, 120));
+      recordBlocked(rawTarget);
       clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
@@ -184,21 +221,28 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
       const scheme = port === 80 ? "http" : "https";
       validated = await resolver(`${scheme}://${checkHost}${port === 443 || port === 80 ? "" : `:${port}`}/`);
     } catch {
-      blockedHosts.push(rawTarget.slice(0, 120));
+      recordBlocked(rawTarget);
       clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
 
     if (upstream) {
       const upSock = trackSocket(net.connect(upstream.port, upstream.host));
+      let tunnelEstablished = false;
       upSock.setTimeout(15000, () => upSock.destroy());
+      clientSocket.once("close", () => upSock.destroy());
       upSock.on("error", () => {
         try {
-          clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+          if (!tunnelEstablished && !clientSocket.destroyed) {
+            clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+          } else {
+            clientSocket.destroy();
+          }
         } catch {}
       });
       upSock.once("connect", () => {
         const authLine = upstream.authHeader ? `Proxy-Authorization: ${upstream.authHeader}\r\n` : "";
+        // Note: upstream CONNECT uses validated.host to preserve TLS SNI/virtual-host routing.
         upSock.write(`CONNECT ${validated.host}:${port} HTTP/1.1\r\nHost: ${validated.host}:${port}\r\n${authLine}\r\n`);
       });
       let headerBuf = Buffer.alloc(0);
@@ -211,11 +255,12 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
         }
         upSock.off("data", onData);
         const firstLine = headerBuf.subarray(0, endIdx).toString("latin1").split("\r\n")[0] || "";
-        if (!/\s200\b/.test(firstLine)) {
-          clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        if (!/^HTTP\/1\.[01]\s+200(?:\s|$)/i.test(firstLine)) {
+          if (!clientSocket.destroyed) clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
           upSock.destroy();
           return;
         }
+        tunnelEstablished = true;
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         const rest = headerBuf.subarray(endIdx + 4);
         if (rest.length > 0) clientSocket.write(rest);
@@ -228,13 +273,20 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
     }
 
     const remoteSock = trackSocket(net.connect(port, validated.pinnedIp));
+    let tunnelEstablished = false;
     remoteSock.setTimeout(15000, () => remoteSock.destroy());
+    clientSocket.once("close", () => remoteSock.destroy());
     remoteSock.on("error", () => {
       try {
-        clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        if (!tunnelEstablished && !clientSocket.destroyed) {
+          clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        } else {
+          clientSocket.destroy();
+        }
       } catch {}
     });
     remoteSock.once("connect", () => {
+      tunnelEstablished = true;
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head && head.length > 0) remoteSock.write(head);
       remoteSock.pipe(clientSocket);
@@ -246,6 +298,7 @@ export function createSsrfFilteringProxy({ upstreamProxy = "", resolver = resolv
 
   return {
     blockedHosts,
+    getBlockedCount: () => blockedCount,
     async listen() {
       await new Promise((resolve, reject) => {
         server.once("error", reject);
@@ -288,10 +341,10 @@ export async function renderUrlWithChromium(
   // Fail fast before queueing or spawning Chromium
   await resolveAndValidatePublicUrl(safeUrl);
 
-  if (activeRender && waitingRenders >= MAX_WAITING_RENDERS) {
+  if (pendingRenders >= 1 + MAX_WAITING_RENDERS) {
     throw new Error("render_js busy (too many concurrent headless renders); retry shortly");
   }
-  waitingRenders += 1;
+  pendingRenders += 1;
   let release;
   const gate = new Promise((resolve) => {
     release = resolve;
@@ -299,8 +352,6 @@ export async function renderUrlWithChromium(
   const waitPrev = renderChain;
   renderChain = waitPrev.then(() => gate, () => gate);
   await waitPrev.catch(() => {});
-  waitingRenders -= 1;
-  activeRender = true;
 
   const clampedWaitMs = Math.max(MIN_WAIT_MS, Math.min(MAX_WAIT_MS, Number(waitMs) || DEFAULT_WAIT_MS));
   const clampedTimeoutMs = Math.max(clampedWaitMs + 5000, Math.min(45000, Number(totalTimeoutMs) || DEFAULT_TOTAL_TIMEOUT_MS));
@@ -392,7 +443,9 @@ export async function renderUrlWithChromium(
       });
       child.on("error", (err) => reject(err));
       child.on("close", (code) => {
-        const html = Buffer.concat(chunks).toString("utf8");
+        const rawBuf = Buffer.concat(chunks);
+        const safeBuf = truncatedBySize ? trimTrailingIncompleteUtf8(rawBuf) : rawBuf;
+        const html = safeBuf.toString("utf8");
         if (timedOut && !html.trim()) {
           reject(new Error(`render_js timed out after ${Math.round(clampedTimeoutMs / 1000)}s`));
           return;
@@ -411,8 +464,10 @@ export async function renderUrlWithChromium(
     }
     return {
       html: result.html,
+      exitCode: result.code,
+      stderrSnippet: result.stderr.split("\n").slice(0, 4).join(" | ").slice(0, 300),
       truncatedBySize: result.truncatedBySize,
-      blockedSubrequests: filterProxy.blockedHosts.length,
+      blockedSubrequests: filterProxy.getBlockedCount(),
     };
   } finally {
     if (killTimer) clearTimeout(killTimer);
@@ -420,7 +475,7 @@ export async function renderUrlWithChromium(
     if (child && child.exitCode === null) killGroup(child, "SIGKILL");
     if (filterProxy) await filterProxy.close().catch(() => {});
     if (profileDir) await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
-    activeRender = false;
+    pendingRenders = Math.max(0, pendingRenders - 1);
     release();
   }
 }

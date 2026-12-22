@@ -325,6 +325,9 @@ const secretPatterns = [
   { name: "API key sk-...", re: /\bsk-[A-Za-z0-9]{20,}\b/ },
   { name: "GitHub PAT", re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   { name: "AWS access key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { name: "Private key block", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { name: "Hardcoded DESK_TOKEN", re: /\bDESK_TOKEN\s*[:=]\s*["']?[A-Za-z0-9._~-]{16,}/ },
+  { name: "Hardcoded Bearer token", re: /Bearer\s+[A-Za-z0-9._~-]{24,}/ },
 ];
 const repoFiles = walkRepoFiles(ROOT);
 let leakCount = 0;
@@ -340,8 +343,31 @@ for (const full of repoFiles) {
 }
 const posCtrl =
   secretPatterns[0].re.test("A1B2".repeat(8)) &&
-  secretPatterns[1].re.test(["sk", "proj" + "1".repeat(24)].join("-"));
+  secretPatterns[1].re.test(["sk", "proj" + "1".repeat(24)].join("-")) &&
+  secretPatterns[4].re.test("-----BEGIN OPENSSH " + "PRIVATE KEY-----") &&
+  secretPatterns[5].re.test("DESK_TOKEN=" + "abcDEF1234567890_x");
 check("Repo secret hygiene scan (with positive control)", leakCount === 0 && posCtrl, `${repoFiles.length} files clean`);
+
+// 7b. Prompt / runtime instruction consistency checks (prevents stale tool counts & ack regressions)
+{
+  const expectedToolCount = REGISTERED_QQBOT_MCP_TOOLS.length;
+  const botSrc = fs.readFileSync(path.join(ROOT, "src/bot.mjs"), "utf8");
+  const sysPromptEx = fs.readFileSync(path.join(ROOT, "config/system-prompt.example.txt"), "utf8");
+  const nyanPromptEx = fs.readFileSync(path.join(ROOT, "config/system-prompt.gemini-nyan.example.txt"), "utf8");
+  check(
+    "No stale routine-ack rule in bot.mjs turn header",
+    !botSrc.includes("耗时读图/联网/生图先发极简确认"),
+    "src/bot.mjs"
+  );
+  check(
+    "Prompt templates match REGISTERED_QQBOT_MCP_TOOLS count",
+    sysPromptEx.includes(`全部 ${expectedToolCount} 个 MCP 工具`) &&
+      nyanPromptEx.includes(`全部 ${expectedToolCount} 个 MCP 工具`) &&
+      botSrc.includes("desk_control（仅限OWNER）") &&
+      botSrc.includes("mw_patch"),
+    `expected=${expectedToolCount}`
+  );
+}
 
 // 8. Recursive dependency license audit
 function collectNodeModulesLicenses(nmRoot, results = []) {

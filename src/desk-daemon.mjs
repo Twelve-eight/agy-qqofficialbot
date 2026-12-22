@@ -20,27 +20,47 @@ const DESK_MAX_TEXT_CHARS = 120000;
 
 const DEFAULT_READ_ALLOWED_HOSTS = [
   "x.com",
-  "*.x.com",
   "twitter.com",
-  "*.twitter.com",
+  "mobile.x.com",
   "github.com",
-  "*.github.com",
+  "raw.githubusercontent.com",
   "reddit.com",
-  "*.reddit.com",
+  "www.reddit.com",
+  "old.reddit.com",
   "bilibili.com",
-  "*.bilibili.com",
+  "www.bilibili.com",
   "zhihu.com",
-  "*.zhihu.com",
+  "www.zhihu.com",
+  "zhuanlan.zhihu.com",
   "news.ycombinator.com",
   "blog.google",
-  "aistudio.google.com",
   "antigravity.google",
   "developers.openai.com",
   "help.openai.com",
 ];
 
 const PRIVATE_READ_PATH_RE =
-  /^\/(messages|direct|settings|account|bookmarks|notifications|logout|compose|i\/flow|billing|oauth|tokens|api\/keys|wallet|payments|privacy|security|home)(?:\/|$|\?)/i;
+  /^\/(messages?|direct|settings|account|bookmarks|notifications|logout|signout|login|signin|signup|register|compose|i\/(?:flow|chat|lists|bookmarks|grok|history)|billing|oauth|auth|tokens?|api\/(?:keys?|v\d+\/(?:me|messages|account|user|settings|tokens|payments)|logout|auth|oauth)|apikey|keys|wallet|payments?|pay|privacy|security|home|prefs|chat|dashboard|watching|stars|issues|pulls|codespaces|sessions|new|creator|collections\/mine|following|inbox|subreddits\/mine|user\/(?:emails|repos)|app\/(?:apikey|prompts|library|billing)|x\/(?:space\/myinfo|web-interface\/nav|msgfeed)|whisper|msg)(?:\/|$|\?)|^\/[^/]+\/(?:settings|likes|bookmarks|lists|saved|hidden|upvoted)(?:\/|$|\?)|^\/[^/]+\/[^/]+\/settings(?:\/|$|\?)/i;
+
+function normalizePathForPrivacyCheck(rawPath) {
+  let s = String(rawPath ?? "/");
+  for (let i = 0; i < 4; i++) {
+    if (!s.includes("%")) break;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(s);
+    } catch {
+      return null; // fail-closed on malformed percent-encoding
+    }
+    if (decoded === s) break;
+    s = decoded;
+  }
+  if (s.includes("\0") || s.includes("\\") || s.includes("%")) return null;
+  s = s.replace(/\/{2,}/g, "/");
+  if (!s.startsWith("/")) s = `/${s}`;
+  const normalized = path.posix.normalize(s).replace(/\/{2,}/g, "/");
+  return normalized.startsWith("/") ? normalized : `/${normalized}`;
+}
 
 const ALLOWED_KEYS = new Set([
   "Return",
@@ -86,8 +106,16 @@ export function isHostAllowedForRead(hostname, allowPatterns) {
   return false;
 }
 
-export function isPrivateReadPath(pathname) {
-  return PRIVATE_READ_PATH_RE.test(String(pathname || "/"));
+export function isPrivateReadPath(pathname, hash = "") {
+  const normPath = normalizePathForPrivacyCheck(pathname);
+  if (normPath === null) return true;
+  if (PRIVATE_READ_PATH_RE.test(normPath)) return true;
+  const rawHash = String(hash || "").trim();
+  if (rawHash.startsWith("#/")) {
+    const normHash = normalizePathForPrivacyCheck(rawHash.slice(1));
+    if (normHash === null || PRIVATE_READ_PATH_RE.test(normHash)) return true;
+  }
+  return false;
 }
 
 function loadDeskToken() {
@@ -116,12 +144,17 @@ function constantTimeTokenMatch(provided, expected) {
 }
 
 function parseAllowPatterns() {
-  const raw = String(process.env.DESK_READ_ALLOWED_HOSTS || "").trim();
-  if (!raw) return DEFAULT_READ_ALLOWED_HOSTS;
-  return raw
+  if (process.env.DESK_READ_ALLOWED_HOSTS === undefined) return DEFAULT_READ_ALLOWED_HOSTS;
+  return String(process.env.DESK_READ_ALLOWED_HOSTS)
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.httpStatus = status;
+  return err;
 }
 
 async function readJsonBody(req) {
@@ -129,11 +162,16 @@ async function readJsonBody(req) {
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > DESK_MAX_BODY_BYTES) throw new Error("request body too large");
+    if (total > DESK_MAX_BODY_BYTES) throw httpError(413, "request body too large");
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw httpError(400, "invalid JSON body");
+  }
 }
 
 function sendJson(res, status, obj) {
@@ -151,7 +189,7 @@ function runXdotool(args, timeoutMs = 8000) {
       "xdotool",
       args,
       {
-        env: { ...process.env, DISPLAY },
+        env: { ...buildSafeChildEnv(process.env, { includeProxy: false }), DISPLAY },
         timeout: timeoutMs,
       },
       (err, stdout, stderr) => {
@@ -172,7 +210,7 @@ function runScrotPng(timeoutMs = 10000) {
       "scrot",
       ["-o", "-z", tmpFile],
       {
-        env: { ...process.env, DISPLAY },
+        env: { ...buildSafeChildEnv(process.env, { includeProxy: false }), DISPLAY },
         timeout: timeoutMs,
       },
       async (err, _stdout, stderr) => {
@@ -316,6 +354,9 @@ async function startDeskDaemon() {
       env,
       detached: true,
     });
+    browserChild.on("error", (err) => {
+      console.error("[qqdesk] Chromium spawn error:", err?.message || err);
+    });
     browserChild.stderr.on("data", () => {}); // prevent pipe backpressure / log spam
     browserChild.unref();
     for (let i = 0; i < 40; i++) {
@@ -347,10 +388,25 @@ async function startDeskDaemon() {
     return tabs[0];
   }
 
-  async function extractTabContent(wsUrl, { includeLinks = false } = {}) {
+  async function extractTabContent(wsUrl, { includeLinks = false, preferMain = false } = {}) {
+    const mainExpr = preferMain
+      ? `(() => {
+          const mainEl = document.querySelector("main, article, [role='main']");
+          if (mainEl) {
+            const mt = String(mainEl.innerText || "").trim();
+            if (mt.length >= 40) return mt;
+          }
+          const clone = document.body ? document.body.cloneNode(true) : null;
+          if (!clone) return "";
+          for (const el of clone.querySelectorAll("header, nav, footer, aside, [role='navigation'], [role='banner']")) {
+            el.remove();
+          }
+          return String(clone.innerText || "");
+        })()`
+      : `(document.body?.innerText || "")`;
     const expr = includeLinks
       ? `(() => {
-          const text = (document.body?.innerText || "").slice(0, ${DESK_MAX_TEXT_CHARS});
+          const text = (${mainExpr}).slice(0, ${DESK_MAX_TEXT_CHARS});
           const els = Array.from(document.querySelectorAll("a[href], button, [role='button'], input[type='submit']"));
           const links = [];
           for (const el of els) {
@@ -364,7 +420,7 @@ async function startDeskDaemon() {
           }
           return JSON.stringify({ title: String(document.title || ""), url: String(location.href || ""), text, links });
         })()`
-      : `JSON.stringify({ title: String(document.title || ""), url: String(location.href || ""), text: (document.body?.innerText || "").slice(0, ${DESK_MAX_TEXT_CHARS}) })`;
+      : `JSON.stringify({ title: String(document.title || ""), url: String(location.href || ""), text: (${mainExpr}).slice(0, ${DESK_MAX_TEXT_CHARS}) })`;
     const evalRes = await cdpCall(wsUrl, "Runtime.evaluate", {
       expression: expr,
       returnByValue: true,
@@ -385,71 +441,108 @@ async function startDeskDaemon() {
     try {
       if (req.method === "GET" && req.url === "/health") {
         const up = await isCdpUp();
-        sendJson(res, 200, { ok: true, cdp_up: up, display: DISPLAY, blocked_subrequests: filterProxy.blockedHosts.length });
+        sendJson(res, 200, { ok: true, cdp_up: up, display: DISPLAY, blocked_subrequests: filterProxy.getBlockedCount() });
         return;
       }
 
       if (req.method === "POST" && req.url === "/read") {
         const body = await readJsonBody(req);
         const isOwner = Boolean(body.owner);
-        const waitMs = Math.max(1500, Math.min(12000, Number(body.wait_ms) || 5000));
-        const scrollSteps = Math.max(0, Math.min(3, Number(body.scroll_steps) || 0));
+        const waitMs = Math.max(1500, Math.min(10000, Number(body.wait_ms) || 5000));
+        const scrollSteps = Math.max(0, Math.min(2, Number(body.scroll_steps) || 0));
         const rawUrl = String(body.url || "").trim();
         if (!rawUrl) {
           sendJson(res, 400, { ok: false, error: "url is required" });
           return;
         }
-        const validated = await resolveAndValidatePublicUrl(rawUrl);
-        const parsed = new URL(validated.url);
+        let preParsed;
+        try {
+          preParsed = new URL(rawUrl);
+        } catch {
+          sendJson(res, 400, { ok: false, error: "invalid url" });
+          return;
+        }
+        if (preParsed.protocol !== "http:" && preParsed.protocol !== "https:") {
+          sendJson(res, 400, { ok: false, error: "only http/https urls are allowed" });
+          return;
+        }
+        if (preParsed.username || preParsed.password) {
+          sendJson(res, 400, { ok: false, error: "url credentials are not allowed" });
+          return;
+        }
         if (!isOwner) {
-          if (!isHostAllowedForRead(parsed.hostname, allowPatterns)) {
+          // Check allowlist & privacy path BEFORE DNS lookup (avoids DNS oracle and returns clean 403)
+          if (!isHostAllowedForRead(preParsed.hostname, allowPatterns)) {
             sendJson(res, 403, {
               ok: false,
-              error: `host "${parsed.hostname}" is not in DESK_READ_ALLOWED_HOSTS for non-OWNER read-only browsing`,
+              error: `host "${preParsed.hostname}" is not in DESK_READ_ALLOWED_HOSTS for non-OWNER read-only browsing`,
             });
             return;
           }
-          if (isPrivateReadPath(parsed.pathname)) {
+          if (isPrivateReadPath(preParsed.pathname, preParsed.hash)) {
             sendJson(res, 403, {
               ok: false,
-              error: `path "${parsed.pathname}" is restricted for non-OWNER read-only browsing`,
+              error: `path "${preParsed.pathname}" is restricted for non-OWNER read-only browsing`,
+            });
+            return;
+          }
+        }
+        const validated = await resolveAndValidatePublicUrl(rawUrl);
+        const parsed = new URL(validated.url);
+        if (!isOwner) {
+          if (!isHostAllowedForRead(parsed.hostname, allowPatterns) || isPrivateReadPath(parsed.pathname, parsed.hash)) {
+            sendJson(res, 403, {
+              ok: false,
+              error: "restricted host or private path",
             });
             return;
           }
         }
 
         const out = await withLock(async () => {
+          if (req.aborted || res.destroyed) return { ok: false, status: 499, error: "client aborted" };
           await ensureBrowserRunning();
           const tmpTab = await cdpJson("/json/new?about%3Ablank", "PUT");
           try {
             await cdpCall(tmpTab.webSocketDebuggerUrl, "Page.navigate", { url: validated.url });
             await new Promise((r) => setTimeout(r, waitMs));
             for (let i = 0; i < scrollSteps; i++) {
+              if (req.aborted || res.destroyed) return { ok: false, status: 499, error: "client aborted" };
               await cdpCall(tmpTab.webSocketDebuggerUrl, "Runtime.evaluate", {
                 expression: "window.scrollBy(0, 800)",
               });
-              await new Promise((r) => setTimeout(r, 1200));
+              await new Promise((r) => setTimeout(r, 1000));
             }
-            const data = await extractTabContent(tmpTab.webSocketDebuggerUrl, { includeLinks: false });
-            // Post-redirect privacy check for non-OWNER
-            if (!isOwner && data.url) {
+            const data = await extractTabContent(tmpTab.webSocketDebuggerUrl, {
+              includeLinks: false,
+              preferMain: !isOwner,
+            });
+            // Post-redirect privacy check for non-OWNER (fail-closed)
+            if (!isOwner) {
+              let finalParsed;
               try {
-                const finalParsed = new URL(data.url);
-                if (!isHostAllowedForRead(finalParsed.hostname, allowPatterns) || isPrivateReadPath(finalParsed.pathname)) {
-                  return {
-                    ok: false,
-                    status: 403,
-                    error: "redirected to restricted host or private path",
-                  };
-                }
-              } catch {}
+                finalParsed = new URL(String(data.url || ""));
+              } catch {
+                return { ok: false, status: 403, error: "invalid final URL after redirect" };
+              }
+              if (
+                (finalParsed.protocol !== "http:" && finalParsed.protocol !== "https:") ||
+                !isHostAllowedForRead(finalParsed.hostname, allowPatterns) ||
+                isPrivateReadPath(finalParsed.pathname, finalParsed.hash)
+              ) {
+                return {
+                  ok: false,
+                  status: 403,
+                  error: "redirected to restricted host or private path",
+                };
+              }
             }
             return { ok: true, mode: "desk_read", ...data, untrusted_data: true };
           } finally {
             await cdpJson(`/json/close/${encodeURIComponent(tmpTab.id)}`).catch(() => {});
           }
         });
-        sendJson(res, out.ok ? 200 : out.status || 500, out);
+        if (!res.destroyed) sendJson(res, out.ok ? 200 : out.status || 500, out);
         return;
       }
 
@@ -469,7 +562,7 @@ async function startDeskDaemon() {
               action,
               display: DISPLAY,
               cdp_up: up,
-              blocked_subrequests: filterProxy.blockedHosts.length,
+              blocked_subrequests: filterProxy.getBlockedCount(),
               active_tab_id: activeTabId,
               tabs: tabs.map((t) => ({ id: t.id, title: String(t.title || "").slice(0, 80), url: String(t.url || "").slice(0, 200) })),
             };
@@ -485,12 +578,16 @@ async function startDeskDaemon() {
             };
           }
           if (action === "new_tab") {
+            let validatedUrl = "";
+            if (body.url) {
+              const v = await resolveAndValidatePublicUrl(String(body.url));
+              validatedUrl = v.url;
+            }
             await ensureBrowserRunning();
             const created = await cdpJson("/json/new?about%3Ablank", "PUT");
             activeTabId = created.id;
-            if (body.url) {
-              const v = await resolveAndValidatePublicUrl(String(body.url));
-              await cdpCall(created.webSocketDebuggerUrl, "Page.navigate", { url: v.url });
+            if (validatedUrl) {
+              await cdpCall(created.webSocketDebuggerUrl, "Page.navigate", { url: validatedUrl });
               await new Promise((r) => setTimeout(r, Math.max(500, Math.min(8000, Number(body.wait_ms) || 2500))));
             }
             return { ok: true, action, tab_id: created.id };
@@ -500,7 +597,7 @@ async function startDeskDaemon() {
             const tid = String(body.tab_id || "").trim();
             const tabs = await listPageTabs();
             const match = tabs.find((t) => t.id === tid);
-            if (!match) throw new Error(`tab not found: ${tid}`);
+            if (!match) throw httpError(404, `tab not found: ${tid}`);
             activeTabId = match.id;
             await cdpJson(`/json/activate/${encodeURIComponent(match.id)}`).catch(() => {});
             return { ok: true, action, tab_id: match.id, url: String(match.url || "").slice(0, 200) };
@@ -508,9 +605,12 @@ async function startDeskDaemon() {
           if (action === "close_tab") {
             await ensureBrowserRunning();
             const tid = String(body.tab_id || activeTabId).trim();
-            await cdpJson(`/json/close/${encodeURIComponent(tid)}`);
-            if (activeTabId === tid) activeTabId = "";
-            return { ok: true, action, closed_tab_id: tid };
+            const tabs = await listPageTabs();
+            const match = tabs.find((t) => t.id === tid);
+            if (!match) throw httpError(404, `tab not found: ${tid}`);
+            await cdpJson(`/json/close/${encodeURIComponent(match.id)}`);
+            if (activeTabId === match.id) activeTabId = "";
+            return { ok: true, action, closed_tab_id: match.id };
           }
           if (action === "wait") {
             const ms = Math.max(200, Math.min(8000, Number(body.ms) || 1500));
@@ -544,8 +644,10 @@ async function startDeskDaemon() {
           }
           if (action === "click") {
             if (typeof body.selector === "string" && body.selector.trim()) {
+              const rawSel = body.selector.trim();
+              if (rawSel.length > 500) throw httpError(400, "selector must be <= 500 chars");
               const tab = await getActiveTab();
-              const sel = JSON.stringify(body.selector.trim());
+              const sel = JSON.stringify(rawSel);
               const r = await cdpCall(tab.webSocketDebuggerUrl, "Runtime.evaluate", {
                 expression: `(() => { const el = document.querySelector(${sel}); if (!el) return "NOT_FOUND"; el.scrollIntoView({block:"center"}); el.click(); return "CLICKED:" + (el.tagName || ""); })()`,
                 returnByValue: true,
@@ -597,7 +699,8 @@ async function startDeskDaemon() {
 
       sendJson(res, 404, { ok: false, error: "not_found" });
     } catch (err) {
-      sendJson(res, 500, { ok: false, error: String(err?.message || err).slice(0, 300) });
+      const status = Number(err?.httpStatus) || 500;
+      if (!res.destroyed) sendJson(res, status, { ok: false, error: String(err?.message || err).slice(0, 300) });
     }
   });
 
@@ -614,10 +717,25 @@ async function startDeskDaemon() {
     console.log("[qqdesk] shutting down...");
     server.close();
     await filterProxy.close().catch(() => {});
-    if (browserChild && browserChild.exitCode === null) {
+    if (browserChild && browserChild.exitCode === null && browserChild.pid) {
+      const child = browserChild;
       try {
-        process.kill(-browserChild.pid, "SIGTERM");
+        process.kill(-child.pid, "SIGTERM");
       } catch {}
+      await new Promise((resolve) => {
+        const done = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {}
+          resolve();
+        }, 2000);
+        child.once("exit", done);
+        if (child.exitCode !== null) done();
+      });
     }
     process.exit(0);
   };

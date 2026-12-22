@@ -1268,33 +1268,35 @@ test("GOV11: dual GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE events preserve
       replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_on_11!!" },
       raw: { author: { member_openid: "OWNER_11", member_role: "owner" } },
     });
-    // Target message arrives twice with same messageId but DIFFERENT msgIdx values
-    await app.handleIncomingMessage({}, {
-      kind: "group",
-      rawEventType: "GROUP_MESSAGE_CREATE",
-      groupOpenid: "GRP_11",
-      senderId: "MEMBER_11",
-      senderName: "Member",
-      mentionedBot: true,
-      messageId: "ROBOT1.0_dup_11!!",
-      msgIdx: "REFIDX_DUP_FIRST",
-      content: "<@!1000000000> hello",
-      replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_dup_11!!" },
-      raw: { author: { member_openid: "MEMBER_11", member_role: "member" } },
-    });
-    await app.handleIncomingMessage({}, {
-      kind: "group",
-      rawEventType: "GROUP_AT_MESSAGE_CREATE",
-      groupOpenid: "GRP_11",
-      senderId: "MEMBER_11",
-      senderName: "Member",
-      mentionedBot: true,
-      messageId: "ROBOT1.0_dup_11!!",
-      msgIdx: "REFIDX_DUP_SECOND",
-      content: "hello",
-      replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_dup_11!!" },
-      raw: { author: { member_openid: "MEMBER_11", member_role: "member" } },
-    });
+    // Target message arrives twice with same messageId but DIFFERENT msgIdx values (concurrently to catch resolvePerson race)
+    await Promise.all([
+      app.handleIncomingMessage({}, {
+        kind: "group",
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        groupOpenid: "GRP_11",
+        senderId: "MEMBER_11",
+        senderName: "Member",
+        mentionedBot: true,
+        messageId: "ROBOT1.0_dup_11!!",
+        msgIdx: "REFIDX_DUP_FIRST",
+        content: "<@!1000000000> hello",
+        replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_dup_11!!" },
+        raw: { author: { member_openid: "MEMBER_11", member_role: "member" } },
+      }),
+      app.handleIncomingMessage({}, {
+        kind: "group",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        groupOpenid: "GRP_11",
+        senderId: "MEMBER_11",
+        senderName: "Member",
+        mentionedBot: true,
+        messageId: "ROBOT1.0_dup_11!!",
+        msgIdx: "REFIDX_DUP_SECOND",
+        content: "hello",
+        replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_dup_11!!" },
+        raw: { author: { member_openid: "MEMBER_11", member_role: "member" } },
+      }),
+    ]);
     sent.length = 0;
     // Quote the SECOND (deduped) msgIdx when invoking /vote recall
     await app.handleIncomingMessage({}, {

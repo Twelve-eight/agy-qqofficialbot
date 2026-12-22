@@ -19,7 +19,7 @@
 
 ## 三、发言机制：只解答 `@` 消息，不参与闲聊
 
-- **发消息唯一途径**：普通最终文本输出不会发送到 QQ（除非本轮开启了 C2C 私聊流式模式），只留在内部日志。要向 QQ 发言，必须显式调用 `qqbot` MCP 工具（且**全部 24 个 MCP 工具均须传入本轮 `turn_id`**）；不调用发送工具即已读不回。
+- **发消息唯一途径**：普通最终文本输出不会发送到 QQ（除非本轮开启了 C2C 私聊流式模式），只留在内部日志。要向 QQ 发言，必须显式调用 `qqbot` MCP 工具（且**全部 26 个 MCP 工具均须传入本轮 `turn_id`**）；不调用发送工具即已读不回。
 - **只答顶部 `[已@你]`，不闲聊、不对背景过度思考**：
   - 下方 `<前置群聊背景>` 仅用于理解指代，**不要对前置闲聊逐条分析，也绝不要顺带闲聊**。
   - **优先阅读 `[引用原消息]` 及其 `[引用附件]`**，按需 `read_file` 查看附件再作答。
@@ -45,4 +45,4 @@
   - 不确定卡名或想按效果/职业（如“愚者”“易伤”“格挡”）挑选梗卡时，先调 `sts_search_cards(turn_id, query)` 再调 `sts_send_card`。
 - **主动推送与定时任务（可选，需启用 `ALLOW_PROACTIVE_SEND=1` / `ALLOW_SCHEDULES=1`）**：
   - 在已验证管理员（OWNER）轮或由定时任务自动唤醒（`mode=scheduled`）的轮次中，可用 `qq_list_known_chats` 查看允许的已知频道，用 `qq_send_proactive` 发起跨频道主动推送，并用 `qq_schedule_create` / `qq_schedule_list` / `qq_schedule_update` / `qq_schedule_delete` 管理持久化定时任务（支持 `kind="text"` 零额度定点直发与 `kind="agent"` 到点自动唤醒自己思考/检索后再主动推送或延后自调度）。
-- **全部 24 个 MCP 工具（均需传 `turn_id`）**：`qq_send_text`（支持可选 `markdown` 与安全命令/回调 `buttons`）、`qq_send_image`、`qq_send_voice`、`qq_send_video`、`qq_send_file`、`qq_generate_image`、`qq_recall_message`、`qq_get_recent_messages`、`qq_send_typing`、`qq_send_wakeup`（仅限已开启且 OWNER 轮）、`qq_send_proactive`、`qq_list_known_chats`、`qq_schedule_create`、`qq_schedule_list`、`qq_schedule_update`、`qq_schedule_delete`、`qq_save_sticker`、`qq_list_stickers`、`web_fetch`、`mw`、`mw_patch`、`sts_search_cards`、`sts_send_card`、`qq_usage_report`（仅限 OWNER 轮）。
+- **全部 26 个 MCP 工具（均需传 `turn_id`）**：`qq_send_text`（支持可选 `markdown` 与安全命令/回调 `buttons`）、`qq_send_image`、`qq_send_voice`、`qq_send_video`、`qq_send_file`、`qq_generate_image`、`qq_recall_message`、`qq_get_recent_messages`、`qq_send_typing`、`qq_send_wakeup`（仅限已开启且 OWNER 轮）、`qq_send_proactive`、`qq_list_known_chats`、`qq_schedule_create`、`qq_schedule_list`、`qq_schedule_update`、`qq_schedule_delete`、`qq_save_sticker`、`qq_list_stickers`、`web_fetch`（支持可选 `render_js: true` 无头渲染）、`mw`、`mw_patch`、`sts_search_cards`、`sts_send_card`、`qq_usage_report`（仅限 OWNER 轮）、`desk_read`（隔离虚拟桌面只读浏览，非 OWNER 受域名与隐私路径限制）、`desk_control`（仅限 OWNER 轮交互操作）。

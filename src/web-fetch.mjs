@@ -372,13 +372,43 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
         waitMs: wait_ms,
         maxBytes: WEB_FETCH_MAX_BYTES,
       });
+      const exitCode = rendered.exitCode;
+      const detectError = (html, title = "") => {
+        const httpErrMatch =
+          String(html || "").match(/class=["']error-code["'][^>]*>\s*(?:HTTP ERROR\s+(\d{3})|(ERR_[A-Z_]+))/i) ||
+          String(html || "").match(/\bHTTP ERROR\s+(\d{3})\b/i);
+        const httpCode = httpErrMatch?.[1] ? Number(httpErrMatch[1]) : null;
+        const netErr = httpErrMatch?.[2] || "";
+        const isChromiumErrPage =
+          Boolean(httpCode && httpCode >= 400) ||
+          Boolean(netErr) ||
+          /id=["']main-frame-error["']/i.test(String(html || ""));
+        if (isChromiumErrPage) {
+          return {
+            failed: true,
+            status: httpCode || null,
+            error: httpCode ? `Chromium HTTP error ${httpCode}` : `Chromium error page (${netErr || title || "unknown"})`,
+          };
+        }
+        if (exitCode !== null && exitCode !== undefined && exitCode !== 0 && !rendered.truncatedBySize) {
+          return {
+            failed: true,
+            status: null,
+            error: `Chromium exited with code ${exitCode}${rendered.stderrSnippet ? `: ${rendered.stderrSnippet}` : ""}`,
+          };
+        }
+        return { failed: false, status: null, error: "" };
+      };
       if (useRaw) {
+        const errInfo = detectError(rendered.html);
         const truncated = rendered.html.length > maxChars;
         return {
-          ok: true,
+          ok: !errInfo.failed,
           mode: "js_rendered_raw",
           final_url: safeUrl,
-          status: 200,
+          status: errInfo.status,
+          ...(errInfo.status === null ? { status_note: "unavailable_in_dump_dom" } : {}),
+          ...(errInfo.failed ? { error: errInfo.error } : {}),
           content_type: "text/html",
           total_chars: rendered.html.length,
           truncated,
@@ -389,16 +419,19 @@ export function createWebFetcher({ proxy = "", baseEnv = process.env, extraEnvAl
         };
       }
       const { title, description, text } = extractReadableTextFromHtml(rendered.html);
+      const errInfo = detectError(rendered.html, title);
       const headerParts = [];
       if (title) headerParts.push(`Title: ${title}`);
       if (description) headerParts.push(`Description: ${description}`);
       const combined = headerParts.length > 0 ? `${headerParts.join("\n")}\n\n${text}` : text;
       const truncated = combined.length > maxChars;
       return {
-        ok: true,
+        ok: !errInfo.failed,
         mode: "js_rendered_html",
         final_url: safeUrl,
-        status: 200,
+        status: errInfo.status,
+        ...(errInfo.status === null ? { status_note: "unavailable_in_dump_dom" } : {}),
+        ...(errInfo.failed ? { error: errInfo.error } : {}),
         content_type: "text/html",
         title,
         total_chars: combined.length,

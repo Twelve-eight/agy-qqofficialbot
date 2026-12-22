@@ -589,9 +589,55 @@ test("SC7: createSsrfFilteringProxy rejects loopback, metadata, non-80/443, and 
     assert.match(r3, /^HTTP\/1\.1 403 /);
     const r4 = await sendRaw("GET http://[::1]/ HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n");
     assert.match(r4, /^HTTP\/1\.1 403 /);
-    assert.equal(proxy.blockedHosts.length, 4);
+    const r5 = await sendRaw("GET http://[::ffff:127.0.0.1]/ HTTP/1.1\r\nHost: [::ffff:127.0.0.1]\r\nConnection: close\r\n\r\n");
+    assert.match(r5, /^HTTP\/1\.1 403 /);
+    const r6 = await sendRaw("CONNECT 0177.0.0.1:443 HTTP/1.1\r\nHost: 0177.0.0.1:443\r\n\r\n");
+    assert.match(r6, /^HTTP\/1\.1 403 /);
+    const r7 = await sendRaw("CONNECT 2130706433:443 HTTP/1.1\r\nHost: 2130706433:443\r\n\r\n");
+    assert.match(r7, /^HTTP\/1\.1 403 /);
+    const r8 = await sendRaw("GET http://localhost./ HTTP/1.1\r\nHost: localhost.\r\nConnection: close\r\n\r\n");
+    assert.match(r8, /^HTTP\/1\.1 403 /);
+    assert.equal(proxy.getBlockedCount(), 8);
+    // Verify blockedHosts sample buffer is capped while counter stays monotonic
+    for (let i = 0; i < 200; i++) {
+      await sendRaw("CONNECT example.com:8080 HTTP/1.1\r\nHost: example.com:8080\r\n\r\n");
+    }
+    assert.equal(proxy.getBlockedCount(), 208);
+    assert.ok(proxy.blockedHosts.length <= 200);
   } finally {
     await proxy.close();
+  }
+
+  // Verify strict CONNECT status line rejects "HTTP/1.1 500 error 200"
+  const fakeUpstream = net.createServer((sock) => {
+    sock.once("data", () => {
+      sock.write("HTTP/1.1 500 error 200\r\n\r\n");
+      sock.end();
+    });
+  });
+  await new Promise((r) => fakeUpstream.listen(0, "127.0.0.1", r));
+  const upPort = fakeUpstream.address().port;
+  const proxyWithUp = createSsrfFilteringProxy({
+    upstreamProxy: `http://127.0.0.1:${upPort}`,
+    resolver: async (url) => ({ url, host: "example.com", pinnedIp: "93.184.216.34" }),
+  });
+  const proxyUpUrl = await proxyWithUp.listen();
+  const upU = new URL(proxyUpUrl);
+  try {
+    const resp = await new Promise((resolve) => {
+      const sock = net.connect(Number(upU.port), "127.0.0.1", () =>
+        sock.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      );
+      let data = "";
+      sock.on("data", (d) => (data += d.toString("latin1")));
+      sock.on("end", () => resolve(data));
+      sock.on("error", () => resolve(data));
+      setTimeout(() => { sock.destroy(); resolve(data); }, 2000);
+    });
+    assert.match(resp, /^HTTP\/1\.1 502 /);
+  } finally {
+    await proxyWithUp.close();
+    await new Promise((r) => fakeUpstream.close(r));
   }
 });
 
@@ -600,8 +646,19 @@ test("SC8: desk_read allowlist/private-path rules, OWNER-only desk_control, and 
   assert.equal(isHostAllowedForRead("api.github.com", ["x.com", "*.github.com"]), true);
   assert.equal(isHostAllowedForRead("evil.com", ["x.com", "*.github.com"]), false);
   assert.equal(isPrivateReadPath("/messages/123"), true);
+  assert.equal(isPrivateReadPath("/%6dessages"), true);
+  assert.equal(isPrivateReadPath("//messages"), true);
+  assert.equal(isPrivateReadPath("/%61ccount"), true);
+  assert.equal(isPrivateReadPath("/%62ookmarks"), true);
+  assert.equal(isPrivateReadPath("/foo/%2e%2e/messages"), true);
+  assert.equal(isPrivateReadPath("/app/apikey"), true);
+  assert.equal(isPrivateReadPath("/message/inbox"), true);
+  assert.equal(isPrivateReadPath("/", "#/whisper"), true);
+  assert.equal(isPrivateReadPath("/%ZZbad"), true);
+  assert.equal(isPrivateReadPath("\\messages"), true);
   assert.equal(isPrivateReadPath("/settings/account"), true);
   assert.equal(isPrivateReadPath("/home"), true);
+  assert.equal(isPrivateReadPath("/api/docs"), false);
   assert.equal(isPrivateReadPath("/OfficialLoganK"), false);
 
   const wsDir = makeTempDir("qqbot-sc8-ws-");
@@ -658,6 +715,107 @@ test("SC8: desk_read allowlist/private-path rules, OWNER-only desk_control, and 
     const ownCtrl = await handler("desk_control", { turn_id: "t_own", action: "status" });
     assert.equal(ownCtrl.ok, true);
     assert.equal(seen[1].body.owner, true);
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("SC9: desk_read spills as .txt, mid-turn non-OWNER revokes OWNER privilege, and desk_control screenshot rolls back rl & records history", async () => {
+  const wsDir = makeTempDir("qqbot-sc9-ws-");
+  const deskDir = path.join(wsDir, "desk");
+  fs.mkdirSync(deskDir, { recursive: true });
+  const deskFile = path.join(deskDir, "desk-shot.png");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  fs.writeFileSync(deskFile, pngBytes);
+  try {
+    let rlRolledBack = 0;
+    let refRecorded = 0;
+    let histRecorded = 0;
+    let shouldFailSend = true;
+    const ownerTurn = {
+      mode: "answer",
+      allowedTools: new Set(["desk_read", "desk_control"]),
+      allowSend: true,
+      hasOwner: true,
+      defaultChatKey: "group:G",
+      workspaceDir: wsDir,
+      channels: new Map([["group:G", { kind: "group", replyTarget: { scope: "group", targetId: "G" } }]]),
+      sentCount: 0,
+      sentIds: [],
+    };
+    const fakeBot = {
+      ...makeFakeBot(),
+      async sendImage() {
+        if (shouldFailSend) throw new Error("send failed");
+        return { id: "ROBOT1.0_sc9_img!!" };
+      },
+    };
+    const handler = createMcpToolDispatcher({
+      botName: "BotTest",
+      activeTurns: new Map([["t_own9", ownerTurn]]),
+      bot: fakeBot,
+      historyMap: {},
+      spillInlineMaxChars: 1200,
+      checkAndRecordSend: () => ({
+        allowed: true,
+        rollback: () => { rlRolledBack += 1; },
+      }),
+      resolveWorkspaceFile: (p) => p,
+      writeMemoryFile: async () => ({}),
+      saveStickerFromFile: async () => ({}),
+      listStickers: () => ({}),
+      markStickerUsed: () => {},
+      handleWebFetch: async () => ({}),
+      generateExternalImage: async () => ({}),
+      extractRefIdxFromSendResp: () => "REFIDX_SC9_IMG",
+      recordRefEntry: () => { refRecorded += 1; },
+      appendHistory: async () => { histRecorded += 1; },
+      deskCall: async (p, body) => {
+        if (p === "/read") return { ok: true, url: body.url, title: "Long", text: "Line\n".repeat(400) };
+        if (p === "/action" && body.action === "screenshot") {
+          return { ok: true, scope: "browser", bytes: pngBytes.length, png_base64: pngBytes.toString("base64") };
+        }
+        return { ok: true };
+      },
+      saveDeskScreenshot: async () => deskFile,
+      consumeMidTurnMessages: (turn) => {
+        if (turn.hasOwner) {
+          turn.hasOwner = false;
+          return { messages: [{ from: "Guest", is_owner: false, text: "hi" }], owner_revoked: true };
+        }
+        return [];
+      },
+      log() {},
+      logWarn() {},
+    });
+
+    // send_to_qq failure rolls back rl & sentCount
+    await assert.rejects(
+      () => handler("desk_control", { turn_id: "t_own9", action: "screenshot", send_to_qq: true }),
+      /send failed/
+    );
+    assert.equal(rlRolledBack, 1);
+    assert.equal(ownerTurn.sentCount, 0);
+
+    // send_to_qq success records ref & history
+    shouldFailSend = false;
+    ownerTurn.hasOwner = true;
+    const okShot = await handler("desk_control", { turn_id: "t_own9", action: "screenshot", send_to_qq: true, caption: "cap" });
+    assert.equal(okShot.sent_image, true);
+    assert.equal(refRecorded, 1);
+    assert.equal(histRecorded, 1);
+    assert.equal(okShot.mid_turn_owner_revoked, true);
+    assert.equal(ownerTurn.hasOwner, false);
+    await assert.rejects(
+      () => handler("desk_control", { turn_id: "t_own9", action: "status" }),
+      /OWNER/
+    );
+
+    // desk_read spills as readable .txt file
+    const longRead = await handler("desk_read", { turn_id: "t_own9", url: "https://x.com/OfficialLoganK" });
+    assert.equal(longRead.spilled, true);
+    assert.match(longRead.spill_path, /\.txt$/);
+    assert.ok(fs.existsSync(path.join(wsDir, longRead.spill_path)));
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
