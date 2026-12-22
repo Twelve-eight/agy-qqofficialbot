@@ -849,6 +849,23 @@ export function createGroupVoteManager({
     });
   }
 
+  async function maybeRecallAnonTrigger(cfg, groupId, msg, vote) {
+    if (!cfg?.anonymous) return;
+    const triggerMid = String(msg?.messageId || "").trim();
+    if (!triggerMid || !isSafeMessageId(triggerMid)) return;
+    if (vote?.targetMessageId && triggerMid === vote.targetMessageId) return;
+    try {
+      const r = await recallFn(bot, groupId, triggerMid);
+      if (r && r.ok !== false) {
+        logger.log(`[GROUP_VOTE] anon trigger recalled vid=${vote.id} mid=${triggerMid.slice(-8)}`);
+      } else if (r?.reason !== "already_recalled_bot" && r?.reason !== "already_recalled_other") {
+        logger.warn(`[GROUP_VOTE] anon trigger recall failed vid=${vote.id} mid=${triggerMid.slice(-8)} reason=${r?.reason || "empty_response"} code=${r?.code ?? ""}`);
+      }
+    } catch (err) {
+      logger.warn(`[GROUP_VOTE] anon trigger recall threw vid=${vote.id}:`, err?.message || err);
+    }
+  }
+
   async function executePassedVote(vote, replyTarget) {
     const nowMs = nowFn();
     clearExpiryTimer(vote.id);
@@ -1412,6 +1429,7 @@ export function createGroupVoteManager({
           else lastVoteCreatedAt.set(cdKey, prevCooldownTs);
           return true;
         }
+        await maybeRecallAnonTrigger(cfg, groupId, msg, vote);
         scheduleExpiryTimer(vote);
         if (vote.yesVoters.size - vote.noVoters.size >= vote.threshold && vote.status === "open") {
           vote.status = "executing";
@@ -1515,6 +1533,7 @@ export function createGroupVoteManager({
         else lastVoteCreatedAt.set(cdKey, prevCooldownTs);
         return true;
       }
+      await maybeRecallAnonTrigger(cfg, groupId, msg, vote);
       scheduleExpiryTimer(vote);
       if (vote.yesVoters.size - vote.noVoters.size >= vote.threshold && vote.status === "open") {
         vote.status = "executing";

@@ -797,16 +797,18 @@ test("GOV6: single start card kept (not recalled), zero mid-vote replacement car
     await voteMgr.handleCommand({ rawText: "/vote config vote-sec 118", chatKey: "group:GRP_6", groupId: "GRP_6", msg: mkMsg("ADMIN_6", "admin"), person: { id: "p0", name: "管理" }, primarySenderId: "ADMIN_6", isOwner: false });
     assert.equal(voteMgr.getGroupConfig("GRP_6").muteVoteDurationSec, 118);
 
-    // Real-name report (default anonymous=false)
+    // Real-name report (default anonymous=false) -> trigger message is NOT recalled
+    const realNameMsg = { ...mkMsg("INIT_1", "member", [{ member_openid: "TGT_6", nickname: "倒霉蛋", member_role: "member", bot: false, is_you: false }]), messageId: "ROBOT1.0_real_trig!!" };
     await voteMgr.handleCommand({
       rawText: "/vote mute 30s",
       chatKey: "group:GRP_6",
       groupId: "GRP_6",
-      msg: mkMsg("INIT_1", "member", [{ member_openid: "TGT_6", nickname: "倒霉蛋", member_role: "member", bot: false, is_you: false }]),
+      msg: realNameMsg,
       person: { id: "p1", name: "发起人甲" },
       primarySenderId: "INIT_1",
       isOwner: false,
     });
+    assert.ok(!recalledMids.includes("ROBOT1.0_real_trig!!"), "non-anonymous trigger message must not be recalled");
     const vid1 = calls.md.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
     const card1Id = calls.md.at(-1).id;
     assert.equal(calls.md.at(-1).opts.keyboard.content.rows[0].buttons[0].action.type, 2);
@@ -837,16 +839,18 @@ test("GOV6: single start card kept (not recalled), zero mid-vote replacement car
     await voteMgr.handleCommand({ rawText: "/vote config anon on", chatKey: "group:GRP_6", groupId: "GRP_6", msg: mkMsg("ADMIN_6", "admin"), person: { id: "p0", name: "管理" }, primarySenderId: "ADMIN_6", isOwner: false });
     assert.equal(voteMgr.getGroupConfig("GRP_6").anonymous, true);
     nowMs += 65_000;
+    const anonMuteMsg = { ...mkMsg("INIT_1", "member", [{ member_openid: "TGT_6", nickname: "倒霉蛋", member_role: "member", bot: false, is_you: false }]), messageId: "ROBOT1.0_anon_mute_trig!!" };
     await voteMgr.handleCommand({
       rawText: "/vote mute 30s",
       chatKey: "group:GRP_6",
       groupId: "GRP_6",
-      msg: mkMsg("INIT_1", "member", [{ member_openid: "TGT_6", nickname: "倒霉蛋", member_role: "member", bot: false, is_you: false }]),
+      msg: anonMuteMsg,
       person: { id: "p1", name: "发起人甲" },
       primarySenderId: "INIT_1",
       isOwner: false,
     });
     const vid2 = calls.md.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
+    assert.ok(recalledMids.includes("ROBOT1.0_anon_mute_trig!!"), "anonymous /vote mute must recall trigger message after sending vote card");
     assert.equal(calls.md.at(-1).opts.keyboard.content.rows[0].buttons[0].action.type, 1, "anonymous mode must fall back to silent type:1 buttons");
     const cancelRes = await voteMgr.handleVoteCallback({ rawData: `vote:x:${vid2}`, groupId: "GRP_6", senderId: "ADMIN_6", isOwner: false, replyTarget: mkMsg("ADMIN_6", "admin").replyTarget });
     const report2 = calls.md.at(-1).content;
@@ -854,6 +858,22 @@ test("GOV6: single start card kept (not recalled), zero mid-vote replacement car
     assert.ok(report2.includes("匿名"), `report2 was: ${report2}`);
     assert.ok(!report2.includes("发起人甲"));
     assert.ok(report2.includes("投票人 #1"));
+
+    // Anonymous /vote recall also recalls trigger message (but not target message prematurely)
+    nowMs += 65_000;
+    const anonRecallMsg = { ...mkMsg("INIT_1", "member"), messageId: "ROBOT1.0_anon_recall_trig!!" };
+    await voteMgr.handleCommand({
+      rawText: "/vote recall",
+      chatKey: "group:GRP_6",
+      groupId: "GRP_6",
+      msg: anonRecallMsg,
+      person: { id: "p1", name: "发起人甲" },
+      primarySenderId: "INIT_1",
+      isOwner: false,
+      quotedModEntry: { messageId: "ROBOT1.0_target_6!!", senderOpenId: "TGT_6", senderName: "倒霉蛋", memberRole: "member", text: "违规", ts: nowMs - 5_000 },
+    });
+    assert.ok(recalledMids.includes("ROBOT1.0_anon_recall_trig!!"), "anonymous /vote recall must recall trigger message");
+    assert.ok(!recalledMids.includes("ROBOT1.0_target_6!!"), "target message must not be recalled until vote passes");
     voteMgr.clearAllTimers();
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
