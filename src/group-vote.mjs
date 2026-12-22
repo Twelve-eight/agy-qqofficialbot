@@ -274,6 +274,8 @@ export function createGroupVoteManager({
   recallFn = recallGroupMessage,
   muteFn = setGroupMemberMute,
   resolveDisplayName = null,
+  resolveMember = null,
+  listMembers = null,
   onCardSent = null,
   timeZone = "Asia/Shanghai",
   refreshDebounceMs = CARD_REFRESH_DEBOUNCE_MS,
@@ -376,6 +378,9 @@ export function createGroupVoteManager({
       ...(raw && typeof raw === "object" ? raw : {}),
     };
     merged.protectOwner = Boolean(merged.protectOwner);
+    if (!merged.qqAliases || typeof merged.qqAliases !== "object" || Array.isArray(merged.qqAliases)) {
+      merged.qqAliases = {};
+    }
     const mv = Number(merged.muteVoteDurationSec);
     merged.muteVoteDurationSec = Number.isFinite(mv) ? Math.min(118, Math.max(30, Math.floor(mv))) : DEFAULT_CONFIG.muteVoteDurationSec;
     const rv = Number(merged.recallVoteEndOffsetSec);
@@ -627,26 +632,112 @@ export function createGroupVoteManager({
     return mdOut.join("\n");
   }
 
+  const QQ_ALIAS_RE = /^\d{5,12}$/;
+  const MAX_QQ_ALIASES_PER_GROUP = 500;
+
+  function resolveMemberToken(groupId, chatKey, cfg, rawToken) {
+    const tok = String(rawToken || "").trim().replace(/^<@!?|>$/g, "");
+    if (!tok) return { status: "none" };
+    // 1) Group-local manual QQ number alias map
+    if (QQ_ALIAS_RE.test(tok) && cfg?.qqAliases && cfg.qqAliases[tok]) {
+      const rec = cfg.qqAliases[tok];
+      if (rec && isSafeOpenId(rec.openId)) {
+        return {
+          status: "ok",
+          matchedAlias: tok,
+          member: {
+            openId: String(rec.openId).trim(),
+            name: sanitizeNickname(rec.name || (typeof resolveDisplayName === "function" ? resolveDisplayName(chatKey, rec.openId) : "") || "群成员", 24),
+            pid: String(rec.pid || ""),
+          },
+        };
+      }
+    }
+    // 2) Host peopleStore lookup (p_XX, nickname, known openId, or 32-char hex openId)
+    if (typeof resolveMember === "function") {
+      const res = resolveMember(chatKey, tok);
+      if (res && res.status === "ok" && res.member && isSafeOpenId(res.member.openId)) {
+        return { status: "ok", member: res.member };
+      }
+      if (res && res.status === "ambiguous") return res;
+    } else if (/^[0-9A-F]{32}$/i.test(tok) && isSafeOpenId(tok)) {
+      return {
+        status: "ok",
+        member: {
+          openId: tok,
+          name: (typeof resolveDisplayName === "function" ? resolveDisplayName(chatKey, tok) : "") || "群成员",
+          pid: "",
+        },
+      };
+    }
+    return { status: "none" };
+  }
+
+  function formatAmbiguousCandidates(candidates) {
+    return (Array.isArray(candidates) ? candidates : [])
+      .slice(0, 6)
+      .map((c) => `${c.pid ? `${c.pid}:` : ""}${c.name || "群成员"}`)
+      .join("、");
+  }
+
+  function resolveReportTarget(vote, replyTarget) {
+    const base = replyTarget || vote?.lastReplyTarget || null;
+    if (
+      vote?.triggerRecalled &&
+      (!base || (base.msgId && base.msgId === vote.triggerMessageId && !base.eventId))
+    ) {
+      // Avoid replying to the already-recalled anonymous trigger message; send as active group message.
+      return { scope: "group", targetId: vote.groupOpenId };
+    }
+    if (!base) return { scope: "group", targetId: vote.groupOpenId };
+    return base;
+  }
+
   async function sendVoteReport(replyTarget, vote, nowMs = nowFn()) {
     const rl = checkAndRecordSend(vote.chatKey);
     if (!rl.allowed) return;
     const mdText = renderVoteReport(vote, { markdown: true, nowMs });
     const plainText = renderVoteReport(vote, { markdown: false, nowMs });
+    const primaryTarget = resolveReportTarget(vote, replyTarget);
+    const activeTarget = { scope: "group", targetId: vote.groupOpenId };
+    const hasRef = Boolean(primaryTarget?.msgId || primaryTarget?.eventId);
+
     if (markdownSupport && typeof bot?.sendMarkdown === "function") {
       try {
-        await bot.sendMarkdown(replyTarget, mdText);
+        await bot.sendMarkdown(primaryTarget, mdText);
         return;
       } catch (err) {
         if (isNonFallbackSendError(err)) {
           logger.warn(`[GROUP_VOTE] report sendMarkdown non-fallback error vid=${vote.id}:`, err?.message || err);
           return;
         }
-        logger.warn(`[GROUP_VOTE] report sendMarkdown fallback to text vid=${vote.id}:`, err?.message || err);
+        if (hasRef) {
+          try {
+            await bot.sendMarkdown(activeTarget, mdText);
+            return;
+          } catch (activeErr) {
+            if (isNonFallbackSendError(activeErr)) {
+              logger.warn(`[GROUP_VOTE] report active sendMarkdown non-fallback error vid=${vote.id}:`, activeErr?.message || activeErr);
+              return;
+            }
+            logger.warn(`[GROUP_VOTE] report active sendMarkdown fallback to text vid=${vote.id}:`, activeErr?.message || activeErr);
+          }
+        } else {
+          logger.warn(`[GROUP_VOTE] report sendMarkdown fallback to text vid=${vote.id}:`, err?.message || err);
+        }
       }
     }
-    await bot.sendText(replyTarget, plainText).catch((err) => {
+    try {
+      await bot.sendText(primaryTarget, plainText);
+    } catch (err) {
+      if (hasRef && !isNonFallbackSendError(err)) {
+        await bot.sendText(activeTarget, plainText).catch((activeErr) => {
+          logger.warn(`[GROUP_VOTE] report active sendText failed vid=${vote.id}:`, activeErr?.message || activeErr);
+        });
+        return;
+      }
       logger.warn(`[GROUP_VOTE] report sendText failed vid=${vote.id}:`, err?.message || err);
-    });
+    }
   }
 
   async function finalizeExpiredVote(voteId) {
@@ -857,9 +948,20 @@ export function createGroupVoteManager({
     try {
       const r = await recallFn(bot, groupId, triggerMid);
       if (r && r.ok !== false) {
+        vote.triggerRecalled = true;
+        vote.triggerMessageId = triggerMid;
+        if (vote.lastReplyTarget?.msgId === triggerMid && !vote.lastReplyTarget?.eventId) {
+          vote.lastReplyTarget = { scope: "group", targetId: groupId };
+        }
         logger.log(`[GROUP_VOTE] anon trigger recalled vid=${vote.id} mid=${triggerMid.slice(-8)}`);
       } else if (r?.reason !== "already_recalled_bot" && r?.reason !== "already_recalled_other") {
         logger.warn(`[GROUP_VOTE] anon trigger recall failed vid=${vote.id} mid=${triggerMid.slice(-8)} reason=${r?.reason || "empty_response"} code=${r?.code ?? ""}`);
+      } else {
+        vote.triggerRecalled = true;
+        vote.triggerMessageId = triggerMid;
+        if (vote.lastReplyTarget?.msgId === triggerMid && !vote.lastReplyTarget?.eventId) {
+          vote.lastReplyTarget = { scope: "group", targetId: groupId };
+        }
       }
     } catch (err) {
       logger.warn(`[GROUP_VOTE] anon trigger recall threw vid=${vote.id}:`, err?.message || err);
@@ -1053,20 +1155,22 @@ export function createGroupVoteManager({
   function formatHelpText(cfg, isAdmin) {
     const lines = [
       `【群风纪投票】状态：${cfg.enabled ? "开启" : "关闭"} | 禁言门槛：净赞成 ${cfg.muteThreshold}（默认 ${formatDurationZh(cfg.defaultMuteSec)}）| 撤回门槛：净赞成 ${cfg.recallThreshold} | 匿名报告：${cfg.anonymous ? "开" : "关"} | 护主：${cfg.protectOwner ? "开" : "关"}`,
+      "- 引用对方任意历史消息再发 /vote mute [时长]：不会 @ 吵到对方（若开启匿名模式，触发消息会在投票卡发出后被立即撤回）",
+      "- 也支持 /vote mute <@成员|p_XX|昵称|已绑定QQ号|member_openid> [时长]（如 60s / 5m / 1h，纯数字按分钟）",
       "- 引用消息发 /vote recall：发起撤回该消息投票（受 QQ 2 分钟时限限制）",
-      "- 引用消息或 @某人 发 /vote mute [时长]：发起禁言投票（如 60s / 5m / 1h，纯数字按分钟）",
+      "- /vote members：查看本群已记录成员短 ID（p_XX）与昵称 | /vote binds：查看已绑定 QQ 号别名",
       "- /vote yes <ID> | /vote no <ID>：文本投票（不可更改）",
-      "- /vote cancel <ID>：发起人或管理员终止整场投票",
-      "- /vote list：查看当前进行中的投票 | /vote status：查看本群阈值配置",
+      "- /vote cancel <ID>：发起人或管理员终止整场投票 | /vote list | /vote status",
     ];
     if (isAdmin) {
       lines.push("【群管理配置（实时群管理员 / OWNER 可用）】");
       lines.push("- /vote on | off");
+      lines.push("- /vote bind <QQ号> <@成员|引用|p_XX|昵称|member_openid> | /vote unbind <QQ号>");
       lines.push("- /vote config mute-votes <2-50> | recall-votes <2-50>");
       lines.push("- /vote config mute-sec <10-86400 或 5m/1h> | vote-sec <30-118> | cooldown <0-3600>");
-      lines.push("- /vote config anon on | off（控制结算报告是否匿名）");
+      lines.push("- /vote config anon on | off（匿名模式：触发消息发卡后立即撤回，按钮回退静默回调，终局报告匿名）");
       lines.push("- /vote config protect-owner on | off（默认关闭，允许投票禁言/撤回机器人 OWNER）");
-      lines.push("- /vote unmute <@成员|member_openid>");
+      lines.push("- /vote unmute <@成员|引用|p_XX|昵称|已绑定QQ号|member_openid>");
     }
     return lines.join("\n");
   }
@@ -1272,6 +1376,112 @@ export function createGroupVoteManager({
       return true;
     }
 
+    if (sub === "members") {
+      if (typeof listMembers !== "function") {
+        await sendPlainNotice(msg.replyTarget, chatKey, "当前实例未接入成员短 ID 索引。");
+        return true;
+      }
+      const list = listMembers(chatKey, 30);
+      if (!Array.isArray(list) || list.length === 0) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "本群暂无已记录发言的成员（成员发过消息后自动登记 p_XX）。");
+        return true;
+      }
+      const lines = list.map((m) => `- ${m.pid} · ${m.name}`);
+      await sendPlainNotice(msg.replyTarget, chatKey, `【本群已记录成员（前 ${list.length} 人）】\n${lines.join("\n")}\n用法：/vote mute p_XX [时长]（不会 @ 吵到对方）`);
+      return true;
+    }
+
+    if (sub === "binds") {
+      const aliases = cfg.qqAliases || {};
+      const entries = Object.entries(aliases);
+      if (entries.length === 0) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "本群尚未绑定 QQ 号别名（管理员可用 /vote bind <QQ号> <@成员|引用|p_XX|昵称> 绑定）。");
+        return true;
+      }
+      const lines = entries.slice(0, 40).map(([qq, rec]) => `- ${qq} → ${sanitizeNickname(rec?.name || "群成员", 24)}${rec?.pid ? ` (${rec.pid})` : ""}`);
+      await sendPlainNotice(msg.replyTarget, chatKey, `【本群 QQ 号别名（${entries.length} 条）】\n${lines.join("\n")}`);
+      return true;
+    }
+
+    if (sub === "bind") {
+      if (!isAdmin) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "仅群管理员/群主或 OWNER 可以绑定 QQ 号别名。");
+        return true;
+      }
+      const qqNum = String(tokens[1] || "").trim();
+      if (!QQ_ALIAS_RE.test(qqNum)) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "用法：/vote bind <5-12位QQ号> <@成员|引用对方消息|p_XX|昵称|member_openid>");
+        return true;
+      }
+      const rawMentions = Array.isArray(msg.mentions) ? msg.mentions : Array.isArray(msg?.raw?.mentions) ? msg.raw.mentions : [];
+      const mentionTarget = rawMentions.find((u) => u && !u.is_you && !u.bot && isSafeOpenId(u.member_openid || u.id));
+      let targetUid = "";
+      let targetName = "";
+      let targetPid = "";
+      if (mentionTarget) {
+        targetUid = String(mentionTarget.member_openid || mentionTarget.id).trim();
+        targetName = sanitizeNickname(mentionTarget.member_nickname || mentionTarget.nickname || mentionTarget.username || "群成员", 24);
+        if (typeof resolveMember === "function") {
+          const r = resolveMember(chatKey, targetUid);
+          if (r?.status === "ok" && r.member) {
+            if (r.member.pid) targetPid = r.member.pid;
+            if (r.member.name) targetName = r.member.name;
+          }
+        }
+      } else if (tokens[2]) {
+        const looked = resolveMemberToken(groupId, chatKey, cfg, tokens.slice(2).join(" "));
+        if (looked.status === "ambiguous") {
+          await sendPlainNotice(msg.replyTarget, chatKey, `匹配到多个成员，请改用 p_XX 或 @：${formatAmbiguousCandidates(looked.candidates)}`);
+          return true;
+        }
+        if (looked.status === "ok") {
+          targetUid = looked.member.openId;
+          targetName = looked.member.name;
+          targetPid = looked.member.pid || "";
+        }
+      } else if (quotedModEntry && isSafeOpenId(quotedModEntry.senderOpenId) && !quotedModEntry.isBot) {
+        targetUid = quotedModEntry.senderOpenId;
+        targetName = sanitizeNickname(quotedModEntry.senderName || "群成员", 24);
+        targetPid = String(quotedModEntry.personId || "");
+      }
+      if (!targetUid) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "未定位到目标成员：请配合 @成员、引用对方历史消息、或提供 p_XX / 昵称 / member_openid。");
+        return true;
+      }
+      const nextAliases = { ...(cfg.qqAliases || {}) };
+      if (!nextAliases[qqNum] && Object.keys(nextAliases).length >= MAX_QQ_ALIASES_PER_GROUP) {
+        await sendPlainNotice(msg.replyTarget, chatKey, `本群别名已达上限（${MAX_QQ_ALIASES_PER_GROUP}），请先 /vote unbind 旧项。`);
+        return true;
+      }
+      nextAliases[qqNum] = {
+        openId: targetUid,
+        name: targetName || "群成员",
+        ...(targetPid ? { pid: targetPid } : {}),
+        boundBy: primarySenderId,
+        updatedAt: nowFn(),
+      };
+      updateGroupConfig(groupId, { qqAliases: nextAliases });
+      await sendPlainNotice(msg.replyTarget, chatKey, `已在本群绑定：${qqNum} → ${targetName || "群成员"}${targetPid ? ` (${targetPid})` : ""}。之后可直接发 /vote mute ${qqNum} [时长]（不会 @ 到对方）。`);
+      return true;
+    }
+
+    if (sub === "unbind") {
+      if (!isAdmin) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "仅群管理员/群主或 OWNER 可以解除 QQ 号别名绑定。");
+        return true;
+      }
+      const qqNum = String(tokens[1] || "").trim();
+      if (!QQ_ALIAS_RE.test(qqNum) || !cfg.qqAliases?.[qqNum]) {
+        await sendPlainNotice(msg.replyTarget, chatKey, "用法：/vote unbind <已绑定的QQ号>");
+        return true;
+      }
+      const nextAliases = { ...(cfg.qqAliases || {}) };
+      delete nextAliases[qqNum];
+      updateGroupConfig(groupId, { qqAliases: nextAliases });
+      await sendPlainNotice(msg.replyTarget, chatKey, `已解除本群 QQ 号别名：${qqNum}。`);
+      return true;
+    }
+
     if (sub === "unmute") {
       if (!isAdmin) {
         await sendPlainNotice(msg.replyTarget, chatKey, "仅群管理员/群主或 OWNER 可以解除禁言。");
@@ -1281,13 +1491,22 @@ export function createGroupVoteManager({
         (u) => u && !u.is_you && !u.bot && isSafeOpenId(u.member_openid || u.id)
       );
       const rawArgId = rest.replace(/^<@!?|>$/g, "").trim();
-      const targetUid = mentionTarget
-        ? String(mentionTarget.member_openid || mentionTarget.id).trim()
-        : isSafeOpenId(rawArgId)
-          ? rawArgId
-          : quotedModEntry?.senderOpenId || "";
+      let targetUid = "";
+      if (mentionTarget) {
+        targetUid = String(mentionTarget.member_openid || mentionTarget.id).trim();
+      } else if (rawArgId) {
+        const looked = resolveMemberToken(groupId, chatKey, cfg, rawArgId);
+        if (looked.status === "ambiguous") {
+          await sendPlainNotice(msg.replyTarget, chatKey, `匹配到多个成员，请改用 p_XX 或 QQ 别名：${formatAmbiguousCandidates(looked.candidates)}`);
+          return true;
+        }
+        if (looked.status === "ok") targetUid = looked.member.openId;
+        else if (isSafeOpenId(rawArgId)) targetUid = rawArgId;
+      } else if (quotedModEntry?.senderOpenId) {
+        targetUid = quotedModEntry.senderOpenId;
+      }
       if (!targetUid) {
-        await sendPlainNotice(msg.replyTarget, chatKey, "用法：/vote unmute <@成员|member_openid>（或引用对方消息）");
+        await sendPlainNotice(msg.replyTarget, chatKey, "用法：/vote unmute <@成员|引用|p_XX|昵称|已绑定QQ号|member_openid>");
         return true;
       }
       const res = await muteFn(bot, groupId, targetUid, { op: "del" });
@@ -1452,19 +1671,43 @@ export function createGroupVoteManager({
       let targetName = "";
       let targetRole = "";
       let targetIsBot = false;
+      let targetTokenIdx = -1;
       if (mentionTarget) {
         targetOpenId = String(mentionTarget.member_openid || mentionTarget.id).trim();
         targetName = sanitizeNickname(mentionTarget.member_nickname || mentionTarget.nickname || mentionTarget.username || "群成员", 24);
         targetRole = normalizeMemberRole(mentionTarget.member_role);
         targetIsBot = Boolean(mentionTarget.bot);
-      } else if (quotedModEntry && isSafeOpenId(quotedModEntry.senderOpenId)) {
-        targetOpenId = quotedModEntry.senderOpenId;
-        targetName = sanitizeNickname(quotedModEntry.senderName || "群成员", 24);
-        targetRole = normalizeMemberRole(quotedModEntry.memberRole);
-        targetIsBot = Boolean(quotedModEntry.isBot);
+      } else {
+        // Support selector tokens (QQ alias / p_XX / nickname / 32-hex openId) before OR after duration token (e.g. "123456 30s" or "30s 123456")
+        const nonMentionTokens = tokens.slice(1);
+        for (let i = 0; i < nonMentionTokens.length; i++) {
+          const tok = nonMentionTokens[i];
+          if (/^\d+[smhd]$/i.test(tok)) continue; // explicit unit duration, not a member selector
+          const looked = resolveMemberToken(groupId, chatKey, cfg, tok);
+          if (looked.status === "ambiguous") {
+            await sendPlainNotice(msg.replyTarget, chatKey, `匹配到多个成员，请改用 p_XX 或绑定 QQ 别名：${formatAmbiguousCandidates(looked.candidates)}`);
+            return true;
+          }
+          if (looked.status === "ok") {
+            targetOpenId = looked.member.openId;
+            targetName = looked.member.name;
+            targetTokenIdx = i + 1;
+            break;
+          }
+        }
+        if (!targetOpenId && quotedModEntry && isSafeOpenId(quotedModEntry.senderOpenId)) {
+          targetOpenId = quotedModEntry.senderOpenId;
+          targetName = sanitizeNickname(quotedModEntry.senderName || "群成员", 24);
+          targetRole = normalizeMemberRole(quotedModEntry.memberRole);
+          targetIsBot = Boolean(quotedModEntry.isBot);
+        }
       }
       if (!targetOpenId) {
-        await sendPlainNotice(msg.replyTarget, chatKey, "请引用目标成员的消息或 @该成员 再发 /vote mute [时长]。");
+        await sendPlainNotice(
+          msg.replyTarget,
+          chatKey,
+          "请引用对方任意历史消息（不会 @ 吵到对方；匿名模式下触发消息发卡后即撤回），或使用 @成员 / p_XX / 昵称 / 已绑定QQ号 / member_openid 再发 /vote mute [时长]。"
+        );
         return true;
       }
       if (targetIsBot) {
@@ -1482,7 +1725,10 @@ export function createGroupVoteManager({
       }
 
       let muteDurationSec = cfg.defaultMuteSec;
-      const durToken = tokens.slice(1).find((t) => /^\d+[smhd]?$/i.test(t));
+      const durToken = tokens
+        .slice(1)
+        .filter((_, idx) => idx + 1 !== targetTokenIdx)
+        .find((t) => /^\d+[smhd]?$/i.test(t));
       if (durToken) {
         const parsed = parseDurationToSec(durToken, { bareUnit: "m", min: 10, max: cfg.maxMuteSec });
         if (parsed === null) {

@@ -3125,6 +3125,70 @@ export async function createBotApp(options = {}) {
     return "";
   }
 
+  function listGroupMembers(chatKey, limit = 200) {
+    const prefix = `scoped:${chatKey}:`;
+    const seen = new Map();
+    const index = peopleStore?.index;
+    const people = peopleStore?.people;
+    if (!index || !people) return [];
+    for (const [k, pid] of Object.entries(index)) {
+      if (!k.startsWith(prefix)) continue;
+      const openId = k.slice(prefix.length).trim();
+      if (!openId || !isSafeOpenId(openId) || seen.has(openId)) continue;
+      const person = people[pid];
+      if (!person) continue;
+      seen.set(openId, {
+        pid: String(person.id || pid),
+        openId,
+        name: sanitizeNickname(person.name || "群成员", 24) || "群成员",
+        namesSeen: Array.isArray(person.namesSeen)
+          ? person.namesSeen.map((n) => sanitizeNickname(n, 24)).filter(Boolean)
+          : [],
+      });
+    }
+    return [...seen.values()].sort((a, b) => a.pid.localeCompare(b.pid)).slice(0, Math.max(1, limit));
+  }
+
+  function resolveGroupMemberByQuery(chatKey, rawQuery) {
+    const q = String(rawQuery || "").trim().replace(/^<@!?|>$/g, "");
+    if (!q) return { status: "none" };
+    const members = listGroupMembers(chatKey, 500);
+    const qLower = q.toLowerCase();
+
+    // 1) Exact known member_openid or real 32-char hex openid
+    const byOid = members.find((m) => m.openId === q || m.openId.toLowerCase() === qLower);
+    if (byOid) return { status: "ok", member: byOid };
+    if (/^[0-9A-F]{32}$/i.test(q) && isSafeOpenId(q)) {
+      return {
+        status: "ok",
+        member: { pid: "", openId: q, name: resolveKnownDisplayName(chatKey, q) || "群成员", namesSeen: [] },
+      };
+    }
+
+    // 2) Exact internal short ID (e.g. p_03)
+    if (/^p_\d+$/i.test(q)) {
+      const byPid = members.find((m) => m.pid.toLowerCase() === qLower);
+      return byPid ? { status: "ok", member: byPid } : { status: "none" };
+    }
+
+    // 3) Exact display name or seen nickname (case-insensitive)
+    const exact = members.filter(
+      (m) => m.name.toLowerCase() === qLower || m.namesSeen.some((n) => n.toLowerCase() === qLower)
+    );
+    if (exact.length === 1) return { status: "ok", member: exact[0] };
+    if (exact.length > 1) return { status: "ambiguous", candidates: exact.slice(0, 6) };
+
+    // 4) Substring match fallback (only when >= 2 chars)
+    if (q.length >= 2) {
+      const partial = members.filter(
+        (m) => m.name.toLowerCase().includes(qLower) || m.namesSeen.some((n) => n.toLowerCase().includes(qLower))
+      );
+      if (partial.length === 1) return { status: "ok", member: partial[0] };
+      if (partial.length > 1) return { status: "ambiguous", candidates: partial.slice(0, 6) };
+    }
+    return { status: "none" };
+  }
+
   const groupVoteManager = createGroupVoteManager({
     enabled: GROUP_VOTE_ENABLED,
     markdownSupport: QQ_MARKDOWN_SUPPORT,
@@ -3135,6 +3199,8 @@ export async function createBotApp(options = {}) {
     bot,
     checkAndRecordSend,
     resolveDisplayName: resolveKnownDisplayName,
+    resolveMember: resolveGroupMemberByQuery,
+    listMembers: listGroupMembers,
     timeZone: SCHEDULE_TIMEZONE || "Asia/Shanghai",
     onCardSent: ({ chatKey, messageId, resp, text, ts }) => {
       recordRefEntry({

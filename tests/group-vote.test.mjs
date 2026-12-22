@@ -1284,6 +1284,10 @@ test("GOV11: dual GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE events preserve
       ALLOW_ALL_GROUPS: "1",
       GROUP_VOTE_ENABLED: "1",
       GROUP_VOTE_ALLOW_UNMENTIONED_CMD: "1",
+      INBOUND_MIN_INTERVAL_SEC: "0",
+      INBOUND_MAX_PER_HOUR: "200",
+      SEND_PER_10S: "30",
+      SEND_PER_MIN: "100",
       SANDBOX_PREFLIGHT: "0",
       MCP_HOST: "127.0.0.1",
     },
@@ -1359,6 +1363,146 @@ test("GOV11: dual GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE events preserve
     });
     assert.equal(app.groupVoteManager.getActiveVoteCount(), 1, `expected recall vote created, got sent=${JSON.stringify(sent)}`);
     assert.ok(!sent.some((s) => s.content.includes("请引用需要撤回的消息")));
+  } finally {
+    await app.shutdown({ exitProcess: false });
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("GOV12: anon expiry avoids recalled trigger msgId, help shows quote/anon hint, p_XX/nickname & QQ alias bind/unbind work", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "qqbot-gov12-"));
+  const mdCalls = [];
+  const textCalls = [];
+  const recalled = [];
+  const muted = [];
+  const bot = {
+    async sendText(target, content) {
+      textCalls.push({ target, content });
+      return { id: `ROBOT1.0_gov12_t_${textCalls.length}!!` };
+    },
+    async sendMarkdown(target, content, opts) {
+      mdCalls.push({ target, content, opts });
+      return { id: `ROBOT1.0_gov12_md_${mdCalls.length}!!` };
+    },
+    async recallMessage(_target, mid) {
+      recalled.push(mid);
+      return { ok: true };
+    },
+    async request({ method, path: apiPath, body }) {
+      if (method === "PUT" && apiPath.includes("/mute")) {
+        muted.push(body);
+        return { code: 0 };
+      }
+      return {};
+    },
+    on() {},
+    start() {},
+    stop() {},
+  };
+  const app = await createBotApp({
+    env: {
+      QQBOT_APP_ID: "1000000000",
+      QQBOT_APP_SECRET: "dummy-secret",
+      BOT_DATA_DIR: path.join(tmpDir, "data"),
+      BOT_WORKSPACE_DIR: path.join(tmpDir, "ws"),
+      OWNER_OPENIDS: "OWNER_12",
+      ALLOW_ALL_GROUPS: "1",
+      GROUP_VOTE_ENABLED: "1",
+      QQ_MARKDOWN_SUPPORT: "1",
+      INTERACTION_ENABLED: "1",
+      GROUP_VOTE_ALLOW_UNMENTIONED_CMD: "1",
+      INBOUND_MIN_INTERVAL_SEC: "0",
+      INBOUND_MAX_PER_HOUR: "200",
+      SEND_PER_10S: "30",
+      SEND_PER_MIN: "100",
+      SANDBOX_PREFLIGHT: "0",
+      MCP_HOST: "127.0.0.1",
+    },
+    mcpPort: 0,
+    bot,
+    spawnAgyProcess: () => { throw new Error("LLM disabled in GOV12"); },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const sendEvt = (senderId, senderName, role, mid, content, mentions = [], msgIdx = `IDX_${mid}`) =>
+    app.handleIncomingMessage({}, {
+      kind: "group",
+      rawEventType: "GROUP_MESSAGE_CREATE",
+      groupOpenid: "GRP_12",
+      senderId,
+      senderName,
+      mentionedBot: false,
+      messageId: mid,
+      msgIdx,
+      content,
+      replyTarget: { scope: "group", targetId: "GRP_12", msgId: mid },
+      mentions,
+      raw: { author: { member_openid: senderId, member_role: role }, mentions },
+    });
+
+  try {
+    await sendEvt("OWNER_12", "管理", "owner", "m_on_12", "/vote on");
+    await sendEvt("OWNER_12", "管理", "owner", "m_cd_12", "/vote config cooldown 0");
+    await sendEvt("USER_A12", "铃木", "member", "m_u1_12", "普通发言1");
+    await sendEvt("USER_B12", "小红", "member", "m_u2_12", "普通发言2");
+    await sendEvt("USER_C12", "小红", "member", "m_u3_12", "重名发言3");
+
+    // 1) Help text & missing-target hint show quote-no-@ + anonymous auto-recall (distinct senders avoid per-user [CMD_RL])
+    await sendEvt("USER_A12", "铃木", "member", "m_help_12", "/vote help");
+    const helpTxt = textCalls.at(-1).content;
+    assert.ok(helpTxt.includes("引用对方任意历史消息") && helpTxt.includes("不会 @"));
+    assert.ok(helpTxt.includes("若开启匿名模式，触发消息会在投票卡发出后被立即撤回"));
+    await sendEvt("USER_B12", "小红", "member", "m_miss_12", "/vote mute");
+    assert.ok(textCalls.at(-1).content.startsWith("请引用对方任意历史消息") && textCalls.at(-1).content.includes("p_XX"));
+
+    // 2) /vote members lists p_XX without leaking member_openid
+    await sendEvt("USER_C12", "小红", "member", "m_mem_12", "/vote members");
+    const memTxt = textCalls.at(-1).content;
+    assert.ok(memTxt.includes("铃木") && memTxt.includes("p_"), `memTxt=${JSON.stringify(memTxt)} count=${textCalls.length}`);
+    assert.ok(!memTxt.includes("USER_A12"));
+
+    // 3) Ambiguous nickname refuses to guess and lists candidates
+    await sendEvt("USER_D12", "游客", "member", "m_amb_12", "/vote mute 小红 30s");
+    assert.ok(textCalls.at(-1).content.includes("匹配到多个成员"));
+
+    // 4) Non-admin bind rejected; admin binds QQ alias 123456789 -> USER_A12
+    await sendEvt("USER_E12", "路人", "member", "m_badbind_12", "/vote bind 123456789 铃木");
+    assert.ok(textCalls.at(-1).content.includes("仅群管理员"));
+    await sendEvt("OWNER_12", "管理", "owner", "m_bind_12", "/vote bind 123456789 铃木");
+    assert.ok(textCalls.at(-1).content.includes("已在本群绑定：123456789"));
+    await sendEvt("USER_F12", "观众", "member", "m_binds_12", "/vote binds");
+    assert.ok(textCalls.at(-1).content.includes("123456789") && !textCalls.at(-1).content.includes("USER_A12"));
+
+    // 5) /vote mute 123456789 (no duration -> default 60s, NOT 123456789 minutes!)
+    await sendEvt("USER_G12", "甲", "member", "m_mqq_12", "/vote mute 123456789");
+    assert.ok(mdCalls.at(-1).content.includes("禁言 1 分") && mdCalls.at(-1).content.includes("铃木"), mdCalls.at(-1).content);
+    const vid1 = mdCalls.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
+    await sendEvt("OWNER_12", "管理", "owner", "m_c1_12", `/vote cancel ${vid1}`);
+
+    // 6) Anonymous mode: trigger recalled & expiry report sends WITHOUT recalled msgId
+    await sendEvt("OWNER_12", "管理", "owner", "m_anon_12", "/vote config anon on");
+    await sendEvt("USER_H12", "乙", "member", "m_am_12", "/vote mute 123456789 30s");
+    assert.ok(recalled.includes("m_am_12"), "anon trigger must be recalled");
+    const vidAnon = mdCalls.at(-1).content.match(/#(v[a-z0-9]+)/i)[1];
+    const mdBeforeExp = mdCalls.length;
+    app.groupVoteManager.sweepExpiredVotes(Date.now() + 200_000);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(mdCalls.length, mdBeforeExp + 1, "expired anon report must be sent");
+    assert.equal(mdCalls.at(-1).target.msgId, undefined, `must not reference recalled trigger msgId, got ${JSON.stringify(mdCalls.at(-1).target)}`);
+    assert.equal(mdCalls.at(-1).target.eventId, undefined);
+    assert.equal(mdCalls.at(-1).target.targetId, "GRP_12");
+    assert.ok(mdCalls.at(-1).content.includes(`#${vidAnon}`));
+
+    // 7) unbind removes alias so /vote mute 123456789 no longer matches
+    await sendEvt("OWNER_12", "管理", "owner", "m_unb_12", "/vote unbind 123456789");
+    assert.ok(textCalls.at(-1).content.includes("已解除本群 QQ 号别名"));
+    const mdBeforeUnb = mdCalls.length;
+    await sendEvt("USER_I12", "丙", "member", "m_after_12", "/vote mute 123456789 30s");
+    assert.equal(mdCalls.length, mdBeforeUnb, "unbound alias must not open a vote");
+    assert.ok(textCalls.at(-1).content.includes("已绑定QQ号"));
+
+    // 8) Resolve by p_XX works without @
+    await sendEvt("USER_J12", "丁", "member", "m_pid_12", "/vote mute p_03 45s");
+    assert.ok(mdCalls.at(-1).content.includes("禁言 45 秒") && mdCalls.at(-1).content.includes("小红"));
   } finally {
     await app.shutdown({ exitProcess: false });
     await fsp.rm(tmpDir, { recursive: true, force: true });
