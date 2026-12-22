@@ -282,7 +282,7 @@ test("S2/M10: loadSecretWithCredential & fail-closed sandbox preflight audits", 
     .map((t) => t.name)
     .sort();
   assert.deepEqual([...REGISTERED_QQBOT_MCP_TOOLS].sort(), schemaToolNames);
-  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 22);
+  assert.equal(REGISTERED_QQBOT_MCP_TOOLS.length, 23);
 
   const allValidMcpAllows = REGISTERED_QQBOT_MCP_TOOLS.map((t) => `mcp(qqbot/${t})`);
   const fullSafeDeny = [

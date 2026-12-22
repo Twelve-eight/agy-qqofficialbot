@@ -1967,7 +1967,15 @@ export function computeDefaultAutoTrigger(nameZh) {
   return true;
 }
 
-export function formatCost(cost, costUpgraded = null) {
+export function formatUpgradedCardName(name, upgraded = false) {
+  const s = String(name || "").trim();
+  if (!s || !upgraded) return s;
+  const normTail = s.normalize("NFKC");
+  if (normTail.endsWith("+") || /\+\d+$/.test(normTail)) return s;
+  return `${s}+`;
+}
+
+export function formatCost(cost, costUpgraded = null, { upgraded = false } = {}) {
   const fmtOne = (v) => {
     if (v === null || v === undefined || v === "") return "-";
     if (v === -1 || v === "X" || v === "x") return "X";
@@ -1975,8 +1983,35 @@ export function formatCost(cost, costUpgraded = null) {
     return String(v);
   };
   const base = fmtOne(cost);
-  if (costUpgraded !== null && costUpgraded !== undefined && fmtOne(costUpgraded) !== base) {
-    return `${base} (升级 ${fmtOne(costUpgraded)})`;
+  const hasUpg = costUpgraded !== null && costUpgraded !== undefined && costUpgraded !== "";
+  const upg = hasUpg ? fmtOne(costUpgraded) : base;
+  if (upgraded) {
+    if (hasUpg && upg !== base && cost !== null && cost !== undefined && cost !== "") {
+      return `${upg} (原 ${base})`;
+    }
+    return upg;
+  }
+  if (hasUpg && upg !== base) {
+    return `${base} (升级 ${upg})`;
+  }
+  return base;
+}
+
+export function formatStarCost(starCost, starCostUpgraded = null, { upgraded = false } = {}) {
+  const hasBase = starCost !== null && starCost !== undefined && starCost !== "";
+  const hasUpg = starCostUpgraded !== null && starCostUpgraded !== undefined && starCostUpgraded !== "";
+  if (upgraded) {
+    if (!hasUpg && !hasBase) return "";
+    const upg = String(hasUpg ? starCostUpgraded : starCost);
+    if (hasBase && hasUpg && upg !== String(starCost)) {
+      return `${upg} (原 ${starCost})`;
+    }
+    return upg;
+  }
+  if (!hasBase) return "";
+  const base = String(starCost);
+  if (hasUpg && String(starCostUpgraded) !== base) {
+    return `${base} (升级 ${starCostUpgraded})`;
   }
   return base;
 }

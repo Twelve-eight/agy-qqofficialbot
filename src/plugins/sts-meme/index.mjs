@@ -7,17 +7,27 @@ import {
   loadCardCatalogFromFile,
 } from "./catalog.mjs";
 import { handleStsCommand, isStsCommandText } from "./commands.mjs";
-import { formatCost, getCharacterLabel, getGameLabel, getRarityLabel, getTypeLabel } from "./defaults.mjs";
+import {
+  formatCost,
+  formatUpgradedCardName,
+  getCharacterLabel,
+  getGameLabel,
+  getRarityLabel,
+  getTypeLabel,
+} from "./defaults.mjs";
 import { cleanCardDescription, formatCardHistoryNote, resolveCardImagePath, sendCardReply } from "./responder.mjs";
 import { createStsMemeStore, VALID_REPLY_MODES } from "./store.mjs";
 
 export {
   createCardCatalog,
   createVersionedCatalogManager,
+  extractUpgradeOption,
   extractVersionOption,
   loadCardCatalogFromFile,
   normalizeVersionTag,
+  parseCardQueryIntent,
 } from "./catalog.mjs";
+export { formatUpgradedCardName } from "./defaults.mjs";
 export { isStsCommandText } from "./commands.mjs";
 export { formatCardHistoryNote, formatCardText, resolveCardImagePath } from "./responder.mjs";
 export { createStsMemeStore } from "./store.mjs";
@@ -215,6 +225,7 @@ export function createStsMemePlugin({
         alternates: match.alternates,
         matchedTerm: match.matchedTerm,
         triggerMode: true,
+        upgraded: Boolean(match.upgraded),
         historySource: "auto",
         isHistorical: false,
         replyMode: groupState.replyMode,
@@ -255,7 +266,13 @@ export function createStsMemePlugin({
       format: sentRes.format,
       imageSource: sentRes.imageSource || null,
       messageId: sentRes.messageId || "",
-      historyNote: sentRes.historyNote || formatCardHistoryNote(match.card, { sentImage: sentRes.format !== "text", source: "auto" }),
+      historyNote:
+        sentRes.historyNote ||
+        formatCardHistoryNote(match.card, {
+          sentImage: sentRes.format !== "text",
+          source: "auto",
+          upgraded: Boolean(match.upgraded),
+        }),
     };
   }
 
@@ -263,7 +280,7 @@ export function createStsMemePlugin({
    * Search cards for the LLM via MCP (`sts_search_cards`).
    * Matches title, English name, aliases, character, and card effect description.
    */
-  async function searchCardsForMcp({ query = "", game = "", version = "", limit = 10 } = {}) {
+  async function searchCardsForMcp({ query = "", game = "", version = "", limit = 10, upgraded = undefined } = {}) {
     const resolved = versionManager.getCatalogForVersion(version);
     if (!resolved.ok) {
       return { ok: false, error: resolved.error };
@@ -288,15 +305,27 @@ export function createStsMemePlugin({
       limit: safeLimit,
       game: String(game || "").toLowerCase() === "all" ? "" : game,
       includeDescription: true,
+      upgraded: typeof upgraded === "boolean" ? upgraded : undefined,
     });
     const list = found.exact.length > 0 ? found.exact : found.fuzzy;
     const results = [];
     for (const c of list) {
-      const img = await resolveCardImagePath(c, {
-        customImagesDir,
-        renderedImagesDir,
-        isHistorical: resolved.isHistorical,
-      });
+      const [img, upgImg] = await Promise.all([
+        resolveCardImagePath(c, {
+          customImagesDir,
+          renderedImagesDir,
+          isHistorical: resolved.isHistorical,
+          upgraded: false,
+        }),
+        c.upgradable
+          ? resolveCardImagePath(c, {
+              customImagesDir,
+              renderedImagesDir,
+              isHistorical: resolved.isHistorical,
+              upgraded: true,
+            })
+          : Promise.resolve(null),
+      ]);
       results.push({
         uid: c.uid,
         game: c.game,
@@ -304,18 +333,30 @@ export function createStsMemePlugin({
         version: c.version || resolved.version || "",
         name_zh: c.name_zh,
         name_en: c.name_en,
+        display_name:
+          found.upgraded && c.upgradable
+            ? formatUpgradedCardName(c.name_zh || c.name_en, true)
+            : c.name_zh || c.name_en,
         character: getCharacterLabel(c.character),
         type: getTypeLabel(c.type),
         rarity: getRarityLabel(c.rarity),
+        upgradable: Boolean(c.upgradable),
         cost: formatCost(c.cost, c.cost_upgraded),
+        cost_upgraded: c.upgradable ? (c.cost_upgraded ?? c.cost) : null,
         star_cost: c.star_cost,
+        star_cost_upgraded: c.upgradable ? (c.star_cost_upgraded ?? c.star_cost) : null,
         description: cleanCardDescription(c.description),
+        description_upgraded: c.upgradable
+          ? cleanCardDescription(c.description_upgraded || c.description)
+          : "",
         has_image: Boolean(img),
+        has_upgraded_image: Boolean(upgImg),
       });
     }
     return {
       ok: true,
       query: q,
+      upgraded: Boolean(found.upgraded),
       version: resolved.version || versionManager.latestVersion || "latest",
       total_matches: results.length,
       results,
@@ -324,10 +365,10 @@ export function createStsMemePlugin({
 
   /**
    * Resolve a single card + its verified image path for MCP `sts_send_card`.
-   * Accepts Chinese name, English name, alias, or exact `uid` so the LLM can send
-   * a card image in a single convenient tool call (just like sending a sticker).
+   * Accepts Chinese name, English name, alias, or exact `uid` (including `{CardName}+` or `upgraded: true`)
+   * so the LLM can send a base or upgraded card image in a single convenient tool call.
    */
-  async function resolveCardForMcp({ cardQuery = "", game = "", version = "" } = {}) {
+  async function resolveCardForMcp({ cardQuery = "", game = "", version = "", upgraded = undefined } = {}) {
     const q = String(cardQuery || "").trim();
     if (!q) return { ok: false, error: "Missing required parameter: card" };
 
@@ -343,7 +384,9 @@ export function createStsMemePlugin({
       limit: 6,
       game: String(game || "").toLowerCase() === "all" ? "" : game,
       includeDescription: false,
+      upgraded: typeof upgraded === "boolean" ? upgraded : undefined,
     });
+    const wantUpgraded = Boolean(found.upgraded);
 
     let picked = null;
     let alternates = [];
@@ -361,6 +404,7 @@ export function createStsMemePlugin({
           name_zh: c.name_zh,
           name_en: c.name_en,
           game: c.game,
+          upgradable: Boolean(c.upgradable),
           character: getCharacterLabel(c.character),
         })),
       };
@@ -371,15 +415,29 @@ export function createStsMemePlugin({
       };
     }
 
+    if (wantUpgraded && picked.upgradable === false) {
+      const baseLabel = picked.name_zh || picked.name_en || picked.id;
+      return {
+        ok: false,
+        upgradable: false,
+        card_uid: picked.uid,
+        card_name: baseLabel,
+        error: `Card "${baseLabel}" (${picked.uid}) is non-upgradeable and has no "${formatUpgradedCardName(baseLabel, true)}" version. Remove "+" or pass upgraded: false to send the base card.`,
+      };
+    }
+
     const img = await resolveCardImagePath(picked, {
       customImagesDir,
       renderedImagesDir,
       isHistorical: resolved.isHistorical,
+      upgraded: wantUpgraded,
     });
 
     return {
       ok: true,
       card: picked,
+      upgraded: wantUpgraded,
+      displayName: formatUpgradedCardName(picked.name_zh || picked.name_en, wantUpgraded),
       alternates,
       version: resolved.version || picked.version || versionManager.latestVersion || "",
       isHistorical: resolved.isHistorical,

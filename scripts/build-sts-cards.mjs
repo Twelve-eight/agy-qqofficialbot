@@ -21,14 +21,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inflateRawSync, inflateSync, zstdDecompressSync } from "node:zlib";
+import zlib from "node:zlib";
 import { normalizeVersionTag } from "../src/plugins/sts-meme/catalog.mjs";
-import { computeDefaultAutoTrigger } from "../src/plugins/sts-meme/defaults.mjs";
+import { computeDefaultAutoTrigger, formatUpgradedCardName } from "../src/plugins/sts-meme/defaults.mjs";
+
+const { inflateRawSync, inflateSync, zstdDecompressSync } = zlib;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     sts1Jar: process.env.STS1_JAR || "",
     sts2Pck: process.env.STS2_PCK || "",
@@ -37,6 +39,8 @@ function parseArgs(argv) {
     spireCodexRef: "beta/v0.114.0",
     versions: "all",
     render: true,
+    renderBase: true,
+    renderUpgraded: true,
     forceRender: false,
     renderLimit: 0,
     onlyIds: null,
@@ -53,6 +57,11 @@ function parseArgs(argv) {
     else if (a === "--versions" && argv[i + 1]) args.versions = argv[++i];
     else if (a === "--no-render") args.render = false;
     else if (a === "--render") args.render = true;
+    else if (a === "--no-upgraded-render") args.renderUpgraded = false;
+    else if (a === "--upgraded-only") {
+      args.renderBase = false;
+      args.renderUpgraded = true;
+    }
     else if (a === "--force-render") args.forceRender = true;
     else if (a === "--render-limit" && argv[i + 1]) args.renderLimit = Math.max(0, parseInt(argv[++i], 10) || 0);
     else if (a === "--only-ids" && argv[i + 1]) {
@@ -91,20 +100,52 @@ function toSafeSlug(raw) {
     .replace(/^_+|_+$/g, "");
 }
 
-function computeRenderHash(card) {
+export function computeRenderHash(card, { upgraded = false } = {}) {
+  if (upgraded && card?.upgradable === false) return "";
   const visualChar = card.visual_character || card.character;
+  if (!upgraded) {
+    const keyObj = {
+      v: 2, // bump when renderer layout changes
+      game: card.game,
+      id: card.id,
+      name_zh: card.name_zh,
+      character: card.character,
+      ...(visualChar && visualChar !== card.character ? { visual_character: visualChar } : {}),
+      type: card.type,
+      rarity: card.rarity,
+      cost: card.cost,
+      star_cost: card.star_cost ?? null,
+      description: card.description,
+      ...(card.game === "sts2" && card.id === "INFECTION" ? { overlay: "infection_v1" } : {}),
+    };
+    const key = JSON.stringify(keyObj);
+    return crypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
+  }
+
+  const effCost =
+    card.cost_upgraded !== undefined && card.cost_upgraded !== null ? card.cost_upgraded : card.cost;
+  const baseStar = card.star_cost ?? null;
+  const effStar =
+    card.star_cost_upgraded !== undefined && card.star_cost_upgraded !== null
+      ? card.star_cost_upgraded
+      : baseStar;
+  const effDesc = card.description_upgraded || card.description || "";
+  const upgTitle = formatUpgradedCardName(card.name_zh || card.name_en || card.id, true);
   const keyObj = {
-    v: 2, // bump when renderer layout changes
+    v: 2,
+    upgraded: true,
     game: card.game,
     id: card.id,
-    name_zh: card.name_zh,
+    name_zh: upgTitle,
     character: card.character,
     ...(visualChar && visualChar !== card.character ? { visual_character: visualChar } : {}),
     type: card.type,
     rarity: card.rarity,
-    cost: card.cost,
-    star_cost: card.star_cost ?? null,
-    description: card.description,
+    cost: effCost,
+    cost_changed: effCost !== card.cost,
+    star_cost: effStar,
+    star_cost_changed: effStar !== baseStar,
+    description: effDesc,
   };
   const key = JSON.stringify(keyObj);
   return crypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
@@ -301,12 +342,14 @@ function argSlots(d) {
   return s;
 }
 
-function simulateMethod(clsBuf, cls, m, onOp) {
-  if (!m || m.co < 0) return;
+function simulateMethod(clsBuf, cls, m, onOp, initialFields = null) {
+  if (!m || m.co < 0) return Object.create(null);
   const code = clsBuf.subarray(m.co, m.co + m.cl);
   const ins = decodeJvmCode(code);
-  if (!ins) return;
+  if (!ins) return Object.create(null);
   const st = [];
+  const fields = Object.assign(Object.create(null), { timesUpgraded: { t: "int", v: 0 } }, initialFields || {});
+  const locals = Object.assign(Object.create(null), { 0: { t: "this" } });
   const push = (v) => st.push(v);
   const popN = (n) => (n <= 0 ? [] : st.splice(Math.max(0, st.length - n), n));
   const ldcTok = (idx) => {
@@ -331,12 +374,39 @@ function simulateMethod(clsBuf, cls, m, onOp) {
     else if (op === 0x11) push({ t: "int", v: code.readInt16BE(I.pc + 1) });
     else if (op === 0x12) push(ldcTok(code[I.pc + 1]));
     else if (op === 0x13 || op === 0x14) push(ldcTok(code.readUInt16BE(I.pc + 1)));
-    else if (op >= 0x15 && op <= 0x35) push({ t: "loc" });
-    else if (op >= 0x36 && op <= 0x41) popN(1);
-    else if (op === 0x57) popN(1);
+    else if (op === 0x15 || op === 0x19) push(locals[code[I.pc + 1]] ? { ...locals[code[I.pc + 1]] } : { t: "loc" });
+    else if (op >= 0x1a && op <= 0x1d) push(locals[op - 0x1a] ? { ...locals[op - 0x1a] } : { t: "loc" });
+    else if (op >= 0x2b && op <= 0x2d) push(locals[op - 0x2a] ? { ...locals[op - 0x2a] } : { t: "loc" });
+    else if (op >= 0x16 && op <= 0x35) push({ t: "loc" });
+    else if (op === 0x36 || op === 0x3a) {
+      const [val] = popN(1);
+      if (val) locals[code[I.pc + 1]] = val;
+    } else if (op >= 0x3b && op <= 0x3e) {
+      const [val] = popN(1);
+      if (val) locals[op - 0x3b] = val;
+    } else if (op >= 0x3f && op <= 0x4e) popN(1);
+    else if (op === 0x84) {
+      const idx = code[I.pc + 1];
+      const delta = code.readInt8(I.pc + 2);
+      if (locals[idx]?.t === "int") locals[idx] = { t: "int", v: locals[idx].v + delta };
+    } else if (op === 0x57) popN(1);
     else if (op === 0x59 && st.length) push({ ...st[st.length - 1] });
-    else if (op === 0x5c && st.length > 1) push({ ...st[st.length - 2] });
-    else if (op >= 0x60 && op <= 0x83) {
+    else if (op === 0x5a && st.length >= 2) {
+      const top = { ...st[st.length - 1] };
+      st.splice(st.length - 2, 0, top);
+    } else if (op === 0x5c && st.length > 1) push({ ...st[st.length - 2] });
+    else if (op === 0x74) {
+      const [a] = popN(1);
+      push(a?.t === "int" ? { t: "int", v: -a.v } : { t: "calc" });
+    } else if (op === 0x60 || op === 0x64 || op === 0x68) {
+      const [a, b] = popN(2);
+      if (a?.t === "int" && b?.t === "int") {
+        const v = op === 0x60 ? a.v + b.v : op === 0x64 ? a.v - b.v : a.v * b.v;
+        push({ t: "int", v });
+      } else {
+        push({ t: "calc" });
+      }
+    } else if (op >= 0x60 && op <= 0x83) {
       popN(2);
       push({ t: "calc" });
     } else if ((op >= 0x99 && op <= 0xa4) || op === 0xc6 || op === 0xc7) popN(1);
@@ -349,12 +419,19 @@ function simulateMethod(clsBuf, cls, m, onOp) {
       const [val] = popN(1);
       onOp({ kind: "putstatic", r, val });
     } else if (op === 0xb4) {
-      popN(1);
+      const [obj] = popN(1);
       const r = refOf(code.readUInt16BE(I.pc + 1));
-      push({ t: "gfld", c: r.c, n: r.n });
+      if (obj?.t === "this" && fields[r.n] !== undefined) {
+        push({ ...fields[r.n] });
+      } else {
+        push({ t: "gfld", c: r.c, n: r.n });
+      }
     } else if (op === 0xb5) {
       const r = refOf(code.readUInt16BE(I.pc + 1));
       const [obj, val] = popN(2);
+      if (obj?.t === "this" && val) {
+        fields[r.n] = val;
+      }
       onOp({ kind: "putfield", r, obj, val });
     } else if (op === 0xb6 || op === 0xb7 || op === 0xb8 || op === 0xb9) {
       const r = refOf(code.readUInt16BE(I.pc + 1));
@@ -369,6 +446,7 @@ function simulateMethod(clsBuf, cls, m, onOp) {
       push({ t: "arr" });
     }
   }
+  return fields;
 }
 
 const STS1_HIGHLIGHT_KEYWORDS = [
@@ -405,7 +483,7 @@ const STS1_HIGHLIGHT_KEYWORDS = [
 ];
 const STS1_KEYWORD_RE = new RegExp(`(?<!\\])(${STS1_HIGHLIGHT_KEYWORDS.join("|")})(?!\\[\\/gold\\])`, "g");
 
-function cleanSts1Description(raw, { dmg = null, blk = null, mag = null } = {}) {
+export function cleanSts1Description(raw, { dmg = null, blk = null, mag = null } = {}) {
   if (!raw) return "";
   let s = String(raw);
   if (dmg !== null) s = s.replace(/!D!/g, String(dmg));
@@ -419,11 +497,11 @@ function cleanSts1Description(raw, { dmg = null, blk = null, mag = null } = {}) 
   s = s.replace(/#b([^\s，。！？、；：.!?,]+)/g, "[blue]$1[/blue]");
   // Replace StS1 energy icon tokens [R]/[G]/[B]/[W]/[E] with [energy:1]
   s = s.replace(/\[(?:R|G|B|W|E)\]/g, "[energy:1]");
-  // Remove spaces around CJK text, numbers, and CJK punctuation
-  s = s.replace(/([\u4e00-\u9fff])\s+([\u4e00-\u9fff0-9\[])/g, "$1$2");
-  s = s.replace(/([0-9\]])\s+([\u4e00-\u9fff])/g, "$1$2");
-  s = s.replace(/\s+([，。！？；：、])/g, "$1");
-  s = s.replace(/([，。！？；：、])\s+/g, "$1");
+  // Remove horizontal spaces (preserving `\n` from `NL`) around CJK text, numbers, and CJK punctuation
+  s = s.replace(/([\u4e00-\u9fff])[ \t]+([\u4e00-\u9fff0-9\[])/g, "$1$2");
+  s = s.replace(/([0-9\]])[ \t]+([\u4e00-\u9fff])/g, "$1$2");
+  s = s.replace(/[ \t]+([，。！？；：、])/g, "$1");
+  s = s.replace(/([，。！？；：、])[ \t]+/g, "$1");
   // Highlight standard StS1 keywords in gold (skipping already tagged spans)
   s = s
     .split(/(\[(?:gold|green|red|blue)\][\s\S]*?\[\/(?:gold|green|red|blue)\])/g)
@@ -517,12 +595,14 @@ function extractSts1FromJar(jarPath) {
     let upgMagic = 0;
     let upgCost = null;
     let upgCostDelta = 0;
+    let callsUpgrade = false;
+    let initFields = Object.create(null);
 
     // Inspect <clinit> for ID string constants if needed
     const initM = cls.methods.find((mm) => mm.nm === "<init>" && mm.dsc === "()V") ||
       cls.methods.find((mm) => mm.nm === "<init>");
     if (initM) {
-      simulateMethod(clsBuf, cls, initM, (ev) => {
+      initFields = simulateMethod(clsBuf, cls, initM, (ev) => {
         if (ev.kind === "invoke" && ev.op === 0xb7 && ev.r.n === "<init>" && /Card$/.test(ev.r.c || "")) {
           if (!superCall && ev.args.length >= 9) superCall = ev.args;
         }
@@ -536,15 +616,38 @@ function extractSts1FromJar(jarPath) {
 
     const upgM = cls.methods.find((mm) => mm.nm === "upgrade" && mm.dsc === "()V");
     if (upgM) {
-      simulateMethod(clsBuf, cls, upgM, (ev) => {
-        if (ev.kind === "invoke" && ev.args.length === 1 && ev.args[0]?.t === "int") {
-          if (ev.r.n === "upgradeDamage") upgDamage = ev.args[0].v;
-          else if (ev.r.n === "upgradeBlock") upgBlock = ev.args[0].v;
-          else if (ev.r.n === "upgradeMagicNumber") upgMagic = ev.args[0].v;
-          else if (ev.r.n === "upgradeBaseCost") upgCost = ev.args[0].v;
-          else if (ev.r.n === "upgradeCost") upgCostDelta = ev.args[0].v;
-        }
-      });
+      simulateMethod(
+        clsBuf,
+        cls,
+        upgM,
+        (ev) => {
+          if (ev.kind === "invoke" && ev.r.n === "upgradeName") {
+            callsUpgrade = true;
+          }
+          if (ev.kind === "putfield" && ev.r.n === "upgraded" && ev.val?.t === "int" && ev.val.v === 1) {
+            callsUpgrade = true;
+          }
+          if (ev.kind === "invoke" && ev.args.length === 1 && ev.args[0]?.t === "int") {
+            if (ev.r.n === "upgradeDamage") {
+              upgDamage = ev.args[0].v;
+              callsUpgrade = true;
+            } else if (ev.r.n === "upgradeBlock") {
+              upgBlock = ev.args[0].v;
+              callsUpgrade = true;
+            } else if (ev.r.n === "upgradeMagicNumber") {
+              upgMagic = ev.args[0].v;
+              callsUpgrade = true;
+            } else if (ev.r.n === "upgradeBaseCost") {
+              upgCost = ev.args[0].v;
+              callsUpgrade = true;
+            } else if (ev.r.n === "upgradeCost") {
+              upgCostDelta = ev.args[0].v;
+              callsUpgrade = true;
+            }
+          }
+        },
+        initFields
+      );
     }
 
     if (!superCall) continue;
@@ -581,7 +684,14 @@ function extractSts1FromJar(jarPath) {
     const colorKey = colorTok?.n || "COLORLESS";
     const character = pkg === "status" ? "status" : COLOR_MAP[colorKey] || "colorless";
     const rarity = (rarTok?.n || "COMMON").toLowerCase();
-    const costUpgraded = upgCost !== null ? upgCost : upgCostDelta !== 0 ? Math.max(0, cost + upgCostDelta) : cost;
+    const upgradable = callsUpgrade;
+    const costUpgraded = !upgradable
+      ? null
+      : upgCost !== null
+        ? upgCost
+        : upgCostDelta !== 0 && cost >= 0
+          ? Math.max(0, cost + upgCostDelta)
+          : cost;
 
     const descBase = cleanSts1Description(z?.DESCRIPTION || "", {
       dmg: baseDamage,
@@ -589,11 +699,13 @@ function extractSts1FromJar(jarPath) {
       mag: baseMagic,
     });
     const descUpgRaw = z?.UPGRADE_DESCRIPTION || z?.DESCRIPTION || "";
-    const descUpg = cleanSts1Description(descUpgRaw, {
-      dmg: baseDamage !== null ? baseDamage + upgDamage : null,
-      blk: baseBlock !== null ? baseBlock + upgBlock : null,
-      mag: baseMagic !== null ? baseMagic + upgMagic : null,
-    });
+    const descUpg = upgradable
+      ? cleanSts1Description(descUpgRaw, {
+          dmg: baseDamage !== null ? baseDamage + upgDamage : null,
+          blk: baseBlock !== null ? baseBlock + upgBlock : null,
+          mag: baseMagic !== null ? baseMagic + upgMagic : null,
+        })
+      : "";
 
     const nameZh = String(z?.NAME || "").trim();
     const nameEn = String(e?.NAME || "").trim();
@@ -612,15 +724,18 @@ function extractSts1FromJar(jarPath) {
       character,
       rarity,
       type,
+      upgradable,
       cost,
       cost_upgraded: costUpgraded,
       star_cost: null,
+      star_cost_upgraded: null,
       description: descBase,
-      description_upgraded: descUpg !== descBase ? descUpg : "",
+      description_upgraded: upgradable ? descUpg : "",
       description_en: String(e?.DESCRIPTION || "").trim(),
       auto_trigger: computeDefaultAutoTrigger(nameZh),
     };
-    card.render_hash = computeRenderHash(card);
+    card.render_hash = computeRenderHash(card, { upgraded: false });
+    card.render_hash_upgraded = upgradable ? computeRenderHash(card, { upgraded: true }) : "";
     cards.push(card);
 
     if (imgUrl) {
@@ -953,6 +1068,7 @@ function inspectSts2PckAssets(pck) {
   loadStandalone("ancient_text_bg_skill", "images/compressed_ui/ancient_text_bg_skill.png.import");
   loadStandalone("ancient_text_bg_power", "images/compressed_ui/ancient_text_bg_power.png.import");
   loadStandalone("inline_star", "images/packed/sprite_fonts/star_icon.png.import");
+  loadStandalone("overlay_infection", "images/card_overlays/infection/infection_00.png.import");
   for (const ch of ["ironclad", "silent", "defect", "necrobinder", "regent", "fool", "colorless", "watcher"]) {
     loadStandalone(`inline_energy_${ch}`, `images/packed/sprite_fonts/${ch}_energy_icon.png.import`);
   }
@@ -1056,7 +1172,191 @@ const KNOWN_STS2_BETA_VERSIONS = [
   "v0.96.1",
 ];
 
-function normalizeSts2CardFromCodex(zCard, eCard, versionTag) {
+const STS2_KEYWORD_ZHS = Object.freeze({
+  exhaust: "消耗",
+  ethereal: "虚无",
+  innate: "固有",
+  retain: "保留",
+  sly: "奇巧",
+  unplayable: "不可打出",
+  eternal: "永恒",
+});
+
+function resolveUpgradeNumericCost(baseVal, rawUpgradeVal) {
+  if (rawUpgradeVal === undefined || rawUpgradeVal === null || rawUpgradeVal === "") return baseVal;
+  if (baseVal === "X" || baseVal === "x") return baseVal;
+  if (typeof rawUpgradeVal === "number" && Number.isFinite(rawUpgradeVal)) {
+    if (rawUpgradeVal < 0) {
+      return typeof baseVal === "number" && baseVal >= 0 ? Math.max(0, baseVal + rawUpgradeVal) : baseVal;
+    }
+    return rawUpgradeVal;
+  }
+  const s = String(rawUpgradeVal).trim();
+  if (/^[+-]\d+$/.test(s)) {
+    return typeof baseVal === "number" && baseVal >= 0 ? Math.max(0, baseVal + parseInt(s, 10)) : baseVal;
+  }
+  if (/^\d+$/.test(s)) {
+    return parseInt(s, 10);
+  }
+  return baseVal;
+}
+
+function stripInlineUpgradeDiffSyntax(rawText, { upgraded = false } = {}) {
+  if (!rawText) return "";
+  return String(rawText).replace(/-([^-]+)-\+([^+]+)\+/g, (_, basePart, upgPart) =>
+    upgraded ? upgPart : basePart
+  );
+}
+
+function toLocalizedSts2Keyword(kw) {
+  const s = String(kw || "").trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  return Object.hasOwn(STS2_KEYWORD_ZHS, lower) ? STS2_KEYWORD_ZHS[lower] : s;
+}
+
+export function resolveSts2UpgradedDescription(zCard, eCard, baseDesc, { upgradable = true } = {}) {
+  if (!upgradable) return "";
+  const explicitRaw = String(zCard?.upgrade_description || zCard?.description_upgraded || "").trim();
+  if (explicitRaw) {
+    return stripInlineUpgradeDiffSyntax(explicitRaw, { upgraded: true }).trim();
+  }
+
+  let out = stripInlineUpgradeDiffSyntax(
+    String(zCard?.description_raw || zCard?.description || baseDesc || "").trim(),
+    { upgraded: true }
+  );
+  const upgObj =
+    zCard?.upgrade && typeof zCard.upgrade === "object"
+      ? zCard.upgrade
+      : eCard?.upgrade && typeof eCard.upgrade === "object"
+        ? eCard.upgrade
+        : null;
+  const rawVars =
+    (zCard?.vars && typeof zCard.vars === "object" ? zCard.vars : null) ||
+    (eCard?.vars && typeof eCard.vars === "object" ? eCard.vars : null);
+
+  if (out.includes("{IfUpgraded:")) {
+    out = out.replace(/\{IfUpgraded:show:([^|}]*)\|([^}]*)\}/g, "$1");
+  }
+
+  // Collect upgraded variable pairs (baseValue -> upgradedValue) when vars + upgrade deltas exist
+  const varEntries = new Map(); // normKey -> { key, baseVal, upgVal }
+  const normVarKey = (k) => String(k || "").trim().toLowerCase().replace(/_/g, "");
+  if (rawVars) {
+    for (const [k, v] of Object.entries(rawVars)) {
+      const nk = normVarKey(k);
+      if (v && typeof v === "object") {
+        const b = Number(v.base ?? v.value);
+        const u = v.upgrade !== undefined && v.upgrade !== null ? Number(v.upgrade) : b;
+        if (Number.isFinite(b)) varEntries.set(nk, { key: k, baseVal: b, upgVal: Number.isFinite(u) ? u : b });
+      } else {
+        const b = Number(v);
+        if (Number.isFinite(b)) varEntries.set(nk, { key: k, baseVal: b, upgVal: b });
+      }
+    }
+  }
+
+  const SKIP_UPG_KEYS = new Set([
+    "cost",
+    "star_cost",
+    "starcost",
+    "description",
+    "upgrade_description",
+    "add_keywords",
+    "added_keywords",
+    "keywords_added",
+    "remove_keywords",
+    "removed_keywords",
+    "keywords_removed",
+    "keywords",
+    "vars",
+  ]);
+  const applyVarPatch = (k, rawDelta) => {
+    const nk = normVarKey(k);
+    const hit =
+      varEntries.get(nk) ||
+      varEntries.get(`${nk}power`) ||
+      (nk.endsWith("power") ? varEntries.get(nk.slice(0, -5)) : null);
+    if (!hit) return;
+    if (typeof rawDelta === "number" && Number.isFinite(rawDelta)) {
+      hit.upgVal = rawDelta;
+    } else if (typeof rawDelta === "string") {
+      const s = rawDelta.trim();
+      if (/^[+-]\d+(?:\.\d+)?$/.test(s)) {
+        hit.upgVal = hit.baseVal + Number(s);
+      } else if (/^\d+(?:\.\d+)?$/.test(s)) {
+        hit.upgVal = Number(s);
+      }
+    }
+  };
+
+  if (upgObj) {
+    for (const [k, v] of Object.entries(upgObj)) {
+      if (SKIP_UPG_KEYS.has(k) || SKIP_UPG_KEYS.has(k.toLowerCase())) continue;
+      applyVarPatch(k, v);
+    }
+    if (upgObj.vars && typeof upgObj.vars === "object") {
+      for (const [k, v] of Object.entries(upgObj.vars)) applyVarPatch(k, v);
+    }
+  }
+
+  // Substitute `{VarName...}` or `!VarName!` templates if present
+  if (/\{[A-Za-z0-9_]+(?::[^}]*)?\}/.test(out)) {
+    out = out.replace(/\{([A-Za-z0-9_]+)(?::([^}]*))?\}/g, (full, name, fmt) => {
+      const hit = varEntries.get(normVarKey(name));
+      if (!hit) return full;
+      if (fmt && /energyIcons/i.test(fmt)) return `[energy:${hit.upgVal}]`;
+      if (fmt && /starIcons/i.test(fmt)) return `[star:${hit.upgVal}]`;
+      return hit.upgVal !== hit.baseVal ? `[green]${hit.upgVal}[/green]` : String(hit.upgVal);
+    });
+  } else {
+    // When only formatted `baseDesc` + numeric var deltas exist, replace unambiguous base numbers
+    const changed = [...varEntries.values()].filter((e) => e.upgVal !== e.baseVal);
+    const baseCounts = new Map();
+    for (const e of varEntries.values()) {
+      baseCounts.set(e.baseVal, (baseCounts.get(e.baseVal) || 0) + 1);
+    }
+    for (const e of changed) {
+      if (baseCounts.get(e.baseVal) !== 1) continue;
+      const numRe = new RegExp(`(?<![0-9a-zA-Z:])${e.baseVal}(?![0-9])`, "g");
+      const matches = out.match(numRe);
+      if (matches && matches.length === 1) {
+        out = out.replace(numRe, `[green]${e.upgVal}[/green]`);
+      }
+    }
+  }
+
+  // Apply keyword additions / removals from `upgrade` object when not already reflected
+  const removedKws =
+    upgObj?.remove_keywords || upgObj?.removed_keywords || upgObj?.keywords_removed || [];
+  if (Array.isArray(removedKws)) {
+    for (const kw of removedKws) {
+      const zhKw = toLocalizedSts2Keyword(kw);
+      if (!zhKw) continue;
+      const escaped = zhKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = out
+        .replace(new RegExp(`(?:^|\\n)\\s*(?:\\[gold\\])?${escaped}(?:\\[/gold\\])?[。.]?\\s*(?=\\n|$)`, "g"), "\n")
+        .replace(new RegExp(`(?:\\[gold\\])?${escaped}(?:\\[/gold\\])?[。.]\\s*`, "g"), "");
+    }
+  }
+
+  const addedKws =
+    upgObj?.add_keywords || upgObj?.added_keywords || upgObj?.keywords_added || [];
+  if (Array.isArray(addedKws)) {
+    const beforeSet = new Set(["固有", "保留", "奇巧", "虚无", "不可打出"]);
+    for (const kw of addedKws) {
+      const zhKw = toLocalizedSts2Keyword(kw);
+      if (!zhKw || out.includes(zhKw)) continue;
+      const line = `[gold]${zhKw}[/gold]。`;
+      out = beforeSet.has(zhKw) ? `${line}\n${out}` : `${out}\n${line}`;
+    }
+  }
+
+  return out.replace(/\n{3,}/g, "\n\n").trim() || baseDesc;
+}
+
+export function normalizeSts2CardFromCodex(zCard, eCard, versionTag) {
   const id = String(zCard.id || "").trim();
   const slug = toSafeSlug(id);
   const nameZh = String(zCard.name || "").trim();
@@ -1065,19 +1365,68 @@ function normalizeSts2CardFromCodex(zCard, eCard, versionTag) {
   const visualCharacter = STS2_VISUAL_CARD_POOL_OVERRIDES[id] || character;
   const type = String(zCard.type_key || "Skill").trim().toLowerCase();
   const rarity = String(zCard.rarity_key || "Common").trim().toLowerCase();
-  const cost = zCard.is_x_cost ? -1 : zCard.cost !== undefined && zCard.cost !== null ? zCard.cost : -2;
-  let costUpgraded = cost;
-  if (zCard.upgrade && zCard.upgrade.cost !== undefined && zCard.upgrade.cost !== null) {
-    const rawUp = String(zCard.upgrade.cost).trim();
-    if (/^[+-]\d+$/.test(rawUp) && typeof cost === "number" && cost >= 0) {
-      costUpgraded = Math.max(0, cost + parseInt(rawUp, 10));
-    } else if (/^\d+$/.test(rawUp)) {
-      costUpgraded = parseInt(rawUp, 10);
-    }
+
+  const upgObj = zCard.upgrade ?? eCard?.upgrade;
+  const hasExplicitUpgObj = Boolean(upgObj && typeof upgObj === "object" && Object.keys(upgObj).length > 0);
+  const hasExplicitUpgDesc = Boolean(
+    String(zCard.upgrade_description || zCard.description_upgraded || "").trim()
+  );
+  const nonUpgTypeOrRarity =
+    ["curse", "status", "quest"].includes(type) || ["curse", "status", "quest"].includes(rarity);
+
+  let upgradable;
+  if (typeof zCard.upgradable === "boolean") {
+    upgradable = zCard.upgradable;
+  } else if (typeof zCard.max_upgrade_level === "number") {
+    upgradable = zCard.max_upgrade_level > 0;
+  } else if (typeof eCard?.max_upgrade_level === "number") {
+    upgradable = eCard.max_upgrade_level > 0;
+  } else if (nonUpgTypeOrRarity) {
+    upgradable = hasExplicitUpgObj || hasExplicitUpgDesc;
+  } else if (zCard.upgrade === null && !hasExplicitUpgDesc) {
+    upgradable = false;
+  } else {
+    upgradable = true;
   }
-  const starCost = zCard.is_x_star_cost ? "X" : zCard.star_cost !== undefined && zCard.star_cost !== null ? zCard.star_cost : null;
-  const description = String(zCard.description || "").trim();
-  const descriptionUpgraded = String(zCard.upgrade_description || "").trim();
+
+  // In spire-codex StS2 JSON, unplayable/no-cost cards use cost=-1 with is_x_cost=null/false,
+  // while true X-cost cards set is_x_cost=true (with cost=0 or -1). Normalize unplayable/no-cost
+  // to -2 so only true X-cost cards map to -1 (matching defaults.mjs and sts-card-renderer.html).
+  const rawCostStr = String(zCard.cost ?? "").trim();
+  const cost =
+    zCard.is_x_cost || rawCostStr.toUpperCase() === "X"
+      ? -1
+      : typeof zCard.cost === "number" && zCard.cost >= 0
+        ? zCard.cost
+        : /^\d+$/.test(rawCostStr)
+          ? Number(rawCostStr)
+          : -2;
+  const rawCostUpg =
+    zCard.cost_upgraded ?? zCard.upgrade?.cost ?? eCard?.cost_upgraded ?? eCard?.upgrade?.cost;
+  const costUpgraded = upgradable ? resolveUpgradeNumericCost(cost, rawCostUpg) : null;
+
+  const starCost = zCard.is_x_star_cost
+    ? "X"
+    : zCard.star_cost !== undefined && zCard.star_cost !== null
+      ? zCard.star_cost
+      : null;
+  const rawStarUpg =
+    zCard.star_cost_upgraded ??
+    zCard.upgrade?.star_cost ??
+    zCard.upgrade?.starCost ??
+    eCard?.star_cost_upgraded ??
+    eCard?.upgrade?.star_cost ??
+    eCard?.upgrade?.starCost;
+  const starCostUpgraded = !upgradable
+    ? null
+    : starCost === null && (rawStarUpg === undefined || rawStarUpg === null)
+      ? null
+      : resolveUpgradeNumericCost(starCost, rawStarUpg);
+
+  const description = stripInlineUpgradeDiffSyntax(String(zCard.description || "").trim(), {
+    upgraded: false,
+  });
+  const descriptionUpgraded = resolveSts2UpgradedDescription(zCard, eCard, description, { upgradable });
 
   const card = {
     uid: `sts2:${id}`,
@@ -1092,15 +1441,18 @@ function normalizeSts2CardFromCodex(zCard, eCard, versionTag) {
     ...(visualCharacter !== character ? { visual_character: visualCharacter } : {}),
     rarity,
     type,
+    upgradable,
     cost,
     cost_upgraded: costUpgraded,
     star_cost: starCost,
+    star_cost_upgraded: starCostUpgraded,
     description,
-    description_upgraded: descriptionUpgraded !== description ? descriptionUpgraded : "",
+    description_upgraded: upgradable ? descriptionUpgraded : "",
     description_en: String(eCard?.description || "").trim(),
     auto_trigger: computeDefaultAutoTrigger(nameZh),
   };
-  card.render_hash = computeRenderHash(card);
+  card.render_hash = computeRenderHash(card, { upgraded: false });
+  card.render_hash_upgraded = upgradable ? computeRenderHash(card, { upgraded: true }) : "";
   return card;
 }
 
@@ -1465,6 +1817,60 @@ async function runBatchRenderer({ jobs, sts1Data, sts2Pck, sts2Assets, renderedH
   }
 }
 
+export function buildCardRenderJob(card, { upgraded = false, portraitUrl = "" } = {}) {
+  if (!upgraded) {
+    return {
+      uid: card.uid,
+      id: card.id,
+      game: card.game,
+      version: card.version,
+      upgraded: false,
+      name_zh: card.name_zh,
+      name_en: card.name_en,
+      character: card.character,
+      visual_character: card.visual_character || card.character,
+      type: card.type,
+      rarity: card.rarity,
+      cost: card.cost,
+      cost_changed: false,
+      star_cost: card.star_cost,
+      star_cost_changed: false,
+      description: card.description,
+      render_hash: card.render_hash,
+      portraitUrl,
+    };
+  }
+
+  if (card.upgradable === false || !card.render_hash_upgraded) return null;
+  const effCost =
+    card.cost_upgraded !== undefined && card.cost_upgraded !== null ? card.cost_upgraded : card.cost;
+  const baseStar = card.star_cost ?? null;
+  const effStar =
+    card.star_cost_upgraded !== undefined && card.star_cost_upgraded !== null
+      ? card.star_cost_upgraded
+      : baseStar;
+  return {
+    uid: card.uid,
+    id: card.id,
+    game: card.game,
+    version: card.version,
+    upgraded: true,
+    name_zh: formatUpgradedCardName(card.name_zh || card.name_en || card.id, true),
+    name_en: formatUpgradedCardName(card.name_en, true),
+    character: card.character,
+    visual_character: card.visual_character || card.character,
+    type: card.type,
+    rarity: card.rarity,
+    cost: effCost,
+    cost_changed: effCost !== card.cost,
+    star_cost: effStar,
+    star_cost_changed: effStar !== baseStar,
+    description: card.description_upgraded || card.description,
+    render_hash: card.render_hash_upgraded,
+    portraitUrl,
+  };
+}
+
 // ============================================================================
 // Main Build Pipeline
 // ============================================================================
@@ -1605,39 +2011,35 @@ async function main() {
     `[BUILD] Wrote merged latest cards.json (${mergedLatest.length} total = StS2 ${latestSts2Version}: ${latestSts2Cards.length} + StS1: ${sts1Data?.cards.length || 0})`
   );
 
-  // 4. Deduplicate render jobs across ALL installed versions + StS1 by render_hash
+  // 4. Deduplicate render jobs (both base and upgraded) across ALL installed versions + StS1 by render_hash
   const uniqueJobsByHash = new Map();
-  const addCardJob = (card) => {
-    if (args.onlyIds && !args.onlyIds.has(String(card.id || "").toUpperCase())) return;
-    if (uniqueJobsByHash.has(card.render_hash)) return;
-    if (!args.forceRender && fs.existsSync(path.join(renderedHashDir, `${card.render_hash}.png`))) {
-      return;
-    }
-    let portraitUrl = "";
+  const resolvePortraitUrl = (card) => {
     if (card.game === "sts2" && sts2Assets) {
       const imp = resolveSts2PortraitImport(card, sts2Assets.portraitIndex);
-      if (imp) portraitUrl = `/sts2/portrait/${encodeURIComponent(imp)}`;
+      if (imp) return `/sts2/portrait/${encodeURIComponent(imp)}`;
     } else if (card.game === "sts1" && sts1Data) {
       const pEntry = sts1Data.portraitMap.get(card.uid);
-      if (pEntry) portraitUrl = `/sts1/portrait/${encodeURIComponent(pEntry)}`;
+      if (pEntry) return `/sts1/portrait/${encodeURIComponent(pEntry)}`;
     }
-    uniqueJobsByHash.set(card.render_hash, {
-      uid: card.uid,
-      id: card.id,
-      game: card.game,
-      version: card.version,
-      name_zh: card.name_zh,
-      name_en: card.name_en,
-      character: card.character,
-      visual_character: card.visual_character || card.character,
-      type: card.type,
-      rarity: card.rarity,
-      cost: card.cost,
-      star_cost: card.star_cost,
-      description: card.description,
-      render_hash: card.render_hash,
-      portraitUrl,
-    });
+    return "";
+  };
+  const enqueueJob = (job) => {
+    if (!job || !job.render_hash) return;
+    if (uniqueJobsByHash.has(job.render_hash)) return;
+    if (!args.forceRender && fs.existsSync(path.join(renderedHashDir, `${job.render_hash}.png`))) {
+      return;
+    }
+    uniqueJobsByHash.set(job.render_hash, job);
+  };
+  const addCardJob = (card) => {
+    if (args.onlyIds && !args.onlyIds.has(String(card.id || "").toUpperCase())) return;
+    const portraitUrl = resolvePortraitUrl(card);
+    if (args.renderBase) {
+      enqueueJob(buildCardRenderJob(card, { upgraded: false, portraitUrl }));
+    }
+    if (args.renderUpgraded && card.upgradable !== false && card.render_hash_upgraded) {
+      enqueueJob(buildCardRenderJob(card, { upgraded: true, portraitUrl }));
+    }
   };
 
   // Prioritize latest cards first so `--render-limit` previews cover latest cards immediately
@@ -1674,12 +2076,18 @@ async function main() {
   activeSts2Pck = null;
 }
 
-main()
-  .catch((err) => {
-    console.error("[BUILD FATAL]", err?.stack || err);
-    process.exitCode = 1;
-  })
-  .finally(() => {
-    activeSts2Pck?.close();
-    activeSts2Pck = null;
-  });
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  main()
+    .catch((err) => {
+      console.error("[BUILD FATAL]", err?.stack || err);
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      activeSts2Pck?.close();
+      activeSts2Pck = null;
+    });
+}

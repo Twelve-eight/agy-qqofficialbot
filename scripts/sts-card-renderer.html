@@ -594,6 +594,20 @@
       event: "#1B6131",
     };
 
+    const UPGRADED_GREEN_FILL = "#7FFF00";
+    const STS2_UPGRADED_TITLE_OUTLINE = "#1A521E";
+    const STS2_UPGRADED_COST_OUTLINE = "#1A6625";
+    const STS1_UPGRADED_TITLE_OUTLINE = "#1E3B14";
+    const STS1_UPGRADED_COST_OUTLINE = "#173D14";
+
+    function formatDisplayTitle(rawTitle, upgraded) {
+      const s = String(rawTitle || "").trim();
+      if (!s || !upgraded) return s;
+      const norm = s.normalize("NFKC");
+      if (norm.endsWith("+") || /\+\d+$/.test(norm)) return s;
+      return `${s}+`;
+    }
+
     const TYPE_ZH = {
       attack: "攻击",
       skill: "技能",
@@ -721,7 +735,8 @@
       );
 
       // TitleLabel: (-105, -204) to (105, -150), Regular 400 NotoSansMonoCJKsc @ 26*0.95 with spacing_glyph=1
-      const titleText = job.name_zh || job.name_en || job.id;
+      const isUpgraded = Boolean(job.upgraded);
+      const titleText = formatDisplayTitle(job.name_zh || job.name_en || job.id, isUpgraded);
       let titleFontPx = Math.round(26 * 0.95 * S);
       ctx.save();
       if ("letterSpacing" in ctx) ctx.letterSpacing = "2px";
@@ -731,13 +746,15 @@
         titleFontPx -= 2;
       }
       ctx.restore();
-      const titleOutline = STS2_TITLE_OUTLINE[rarity] || STS2_TITLE_OUTLINE.common;
+      const titleOutline = isUpgraded
+        ? STS2_UPGRADED_TITLE_OUTLINE
+        : STS2_TITLE_OUTLINE[rarity] || STS2_TITLE_OUTLINE.common;
       drawStrokedText(ctx, titleText, cx, cy - 178 * S, {
         font: `400 ${titleFontPx}px ${FONT_STS2_CJK}`,
-        fill: "#FFF6E2",
+        fill: isUpgraded ? UPGRADED_GREEN_FILL : "#FFF6E2",
         stroke: titleOutline,
         strokeWidth: 10,
-        shadowColor: "rgba(0, 0, 0, 0.24)",
+        shadowColor: isUpgraded ? "rgba(0, 0, 0, 0.34)" : "rgba(0, 0, 0, 0.24)",
         shadowOffset: 4,
         shadowBlur: 0,
         letterSpacing: "2px",
@@ -784,10 +801,13 @@
           }
         }
         const costLabel = job.cost === -1 || String(job.cost).toUpperCase() === "X" ? "X" : String(job.cost);
+        const isCostGreen = Boolean(isUpgraded && job.cost_changed && costLabel !== "X");
         drawStrokedText(ctx, costLabel, energyEx + energySize / 2, energyEy + energySize / 2, {
           font: `700 ${32 * S}px ${FONT_STS2_NUM}`,
-          fill: "#FFF6E2",
-          stroke: STS2_ENERGY_OUTLINE[job.character] || "#4D4A43",
+          fill: isCostGreen ? UPGRADED_GREEN_FILL : "#FFF6E2",
+          stroke: isCostGreen
+            ? STS2_UPGRADED_COST_OUTLINE
+            : STS2_ENERGY_OUTLINE[job.character] || "#4D4A43",
           strokeWidth: 11,
           shadowColor: "rgba(0, 0, 0, 0.24)",
           shadowOffset: 4,
@@ -804,15 +824,25 @@
         if (starImg) {
           ctx.drawImage(starImg, sx, sy, ssize, ssize);
         }
-        drawStrokedText(ctx, String(job.star_cost), sx + ssize / 2, sy + ssize / 2 + 1 * S, {
+        const starLabel = String(job.star_cost);
+        const isStarGreen = Boolean(isUpgraded && job.star_cost_changed && starLabel.toUpperCase() !== "X");
+        drawStrokedText(ctx, starLabel, sx + ssize / 2, sy + ssize / 2 + 1 * S, {
           font: `700 ${22 * S}px ${FONT_STS2_NUM}`,
-          fill: "#FFF6E2",
-          stroke: "#175561",
+          fill: isStarGreen ? UPGRADED_GREEN_FILL : "#FFF6E2",
+          stroke: isStarGreen ? STS2_UPGRADED_COST_OUTLINE : "#175561",
           strokeWidth: 9,
           shadowColor: "rgba(0, 0, 0, 0.24)",
           shadowOffset: 4,
           shadowBlur: 0,
         });
+      }
+
+      // Unique StS2 Infection maggot border overlay (exact scenes/cards/overlays/infection.tscn placement)
+      if (job.id === "INFECTION") {
+        const infOverlay = sts2Images.get("overlay_infection");
+        if (infOverlay) {
+          ctx.drawImage(infOverlay, cx - 167 * S, cy - 236 * S, 333 * S, 457 * S);
+        }
       }
       } finally {
         if (portraitImg) portraitImg.close?.();
@@ -915,15 +945,16 @@
       drawSts1Region(`1024/banner_${s1Rarity}`, scale, ox, oy);
 
       // 4. Title text
-      const titleText = job.name_zh || job.name_en || job.id;
+      const isUpgraded = Boolean(job.upgraded);
+      const titleText = formatDisplayTitle(job.name_zh || job.name_en || job.id, isUpgraded);
       const titleLen = [...titleText].length;
       const titleFontPx = titleLen <= 5 ? 48 : titleLen <= 7 ? 42 : titleLen <= 9 ? 36 : 30;
       drawStrokedText(ctx, titleText, ox + 512 * scale, oy + 194 * scale, {
         font: `700 ${titleFontPx}px ${FONT_UI}`,
-        fill: "#FFF6E2",
-        stroke: "#2C2520",
+        fill: isUpgraded ? UPGRADED_GREEN_FILL : "#FFF6E2",
+        stroke: isUpgraded ? STS1_UPGRADED_TITLE_OUTLINE : "#2C2520",
         strokeWidth: 9,
-        shadowColor: "rgba(0,0,0,0.45)",
+        shadowColor: isUpgraded ? "rgba(0,0,0,0.52)" : "rgba(0,0,0,0.45)",
         shadowOffset: 3,
         maxWidth: 440 * scale,
       });
@@ -981,10 +1012,11 @@
             orbReg.h * scale
           );
           const costLabel = job.cost === -1 || String(job.cost).toUpperCase() === "X" ? "X" : String(job.cost);
+          const isCostGreen = Boolean(isUpgraded && job.cost_changed && costLabel !== "X");
           drawStrokedText(ctx, costLabel, orbCx, orbCy + 2, {
             font: `800 ${Math.round(68 * scale)}px ${FONT_UI}`,
-            fill: "#FFF6E2",
-            stroke: "#2C1B14",
+            fill: isCostGreen ? UPGRADED_GREEN_FILL : "#FFF6E2",
+            stroke: isCostGreen ? STS1_UPGRADED_COST_OUTLINE : "#2C1B14",
             strokeWidth: 11,
             shadowColor: "rgba(0,0,0,0.45)",
             shadowOffset: 3,

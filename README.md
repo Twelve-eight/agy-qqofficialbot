@@ -33,7 +33,7 @@
   - `qq_send_text`：UTF-16/ZWJ 代理对安全切分（不劈断 emoji），超段截断时在末段追加截断提示并在返回值中显式报告 `truncated` 与 `dropped_chunks`；支持可选 `QQ_SANITIZE_TEXT=1` 气泡净化、`QQ_MARKDOWN_SUPPORT=1` 原生 Markdown（`msg_type=2`，未开通权限时自动回退纯文本 `msg_type=0`）以及安全内联键盘 `buttons`（仅允许 `command` 与正则校验 `callback`，硬拦截 URL 跳转按钮，无权限自动降级）。
   - **C2C 流式打字机、按钮交互回调、加群/加好友事件与 C2C 主动召回（全部默认关闭/按需开启）**：`C2C_STREAM_ENABLED=1` 通过 `agy --output-format stream-json` + `bot.openStream` 实现私聊实时打字机流式回复（失败自动回退纯文本，已调发送工具不重复发）；`INTERACTION_ENABLED=1` 订阅 `INTERACTION_CREATE`（`1 << 26`）安全处理按钮回调、赞踩反馈与清空会话；`rawEvent` 监听 `GROUP_ADD_ROBOT`/`GROUP_DEL_ROBOT`/`FRIEND_ADD`/`FRIEND_DEL`（可选被动欢迎语与内存队列清理）；`ALLOW_C2C_WAKEUP=1` 与管理员 `/wakeup <p_XX|user_openid> <消息>` 支持受每日配额约束的 C2C 30 天内召回（`is_wakeup=true`）。
   - `web_fetch`：逐跳 DNS 解析 + 完整 IPv4/IPv6 私网拦截 + 直连 `--resolve` 钉死 IP、`curl -q --max-filesize`、代理经 `--config -` 标准输入传递（不进 `ps`）、日志自动脱敏 URL 查询参数。
-  - `sts_search_cards` / `sts_send_card`（启用 `STS_MEME_ENABLED=1` 时生效）：按卡名/职业/效果/历史版本检索并一步向群内发送《杀戮尖塔》一代/二代高清卡图（省略 `caption` 即单发纯卡图，如发表情包般省事；历史记录仅记纯文本摘要，不往后续上下文塞图片）。
+  - `sts_search_cards` / `sts_send_card`（启用 `STS_MEME_ENABLED=1` 时生效）：按卡名/职业/效果/历史版本检索并一步向群内发送《杀戮尖塔》一代/二代原版及升级版（`{卡牌名}+` 或 `upgraded: true`，如 `耸肩无视+`）高清卡图（省略 `caption` 即单发纯卡图，如发表情包般省事；历史记录仅记纯文本摘要，不往后续上下文塞图片）。
 - **Fail-Closed 访问控制、防提权 `/link` 与安全前置检查**
   - 仅订阅并处理 QQ 群聊与 C2C 私聊事件（WebSocket `intents` 限定 `GROUP_AND_C2C`，入站层与 `checkGroupAccess` 双重 Fail-Closed 拒收频道 `guild` / `dm` 事件）。
   - `ALLOWED_GROUPS` 留空且未显式设置 `ALLOW_ALL_GROUPS=1` 时默认拒绝所有群聊；支持 `BLOCKED_OPENIDS` 与按 `(频道, 发送者)` 入站限流（默认 15s 冷却 / 20 次/小时，管理员豁免；对直接 `@`/私聊触发消息在下载附件与写入历史之前生效，未 `@` 群附件下载另受轻量每分钟频控保护）。
@@ -178,16 +178,16 @@ npm start
 | `/link <8位码>`（仅群聊） | 非管理员 | 在目标群内**务必先 `@机器人` 再发送**以消费绑定码（未 `@` 发出或被限流将自动作废并私聊告警；成功后私聊确认；每小时限 5 次失败；管理员禁止合并） |
 | `/reset` / `/new` | `OWNER_OPENIDS` | 重置当前频道会话（`channel` 模式下 `/reset all` 重置全部频道；保留 `memory.md`） |
 | `/wakeup <p_XX\|user_openid> <消息>` | `OWNER_OPENIDS` | 向指定私聊用户发送 30 天内 C2C 召回消息（`is_wakeup=true`，受 `MAX_WAKEUP_PER_DAY` 每日上限与黑名单保护） |
-| `/sts <卡牌名> [--version v0.xxx.x]` | 全员（需 `STS_MEME_ENABLED=1`） | 0-Token 查询《杀戮尖塔》初代/二代卡牌详情与卡图（支持中文/英文/别名、世代 `1`/`2` 与历史版本快照） |
+| `/sts <卡牌名>[+] [--upgrade\|-u] [--version v0.xxx.x]` | 全员（需 `STS_MEME_ENABLED=1`） | 0-Token 查询《杀戮尖塔》初代/二代原版或升级版（`{卡牌名}+`）卡牌详情与卡图（支持中文/英文/别名、世代 `1`/`2` 与历史版本快照） |
 | `/sts versions` / `/sts rank` / `/sts stats` | 全员（需 `STS_MEME_ENABLED=1`） | 查看已收录版本列表、本群卡牌梗 Top 10、塔批排行与当前群配置 |
-| `/sts on\|off\|cd\|prob\|mode\|ban\|allow` | `OWNER_OPENIDS`（需 `STS_MEME_ENABLED=1`） | 开关本群「（卡牌名）了」0-Token 自动触发、调冷却/概率/模式与动态增删黑白名单 |
+| `/sts on\|off\|cd\|prob\|mode\|ban\|allow` | `OWNER_OPENIDS`（需 `STS_MEME_ENABLED=1`） | 开关本群「（卡牌名）了」/「（卡牌名）+了」0-Token 自动触发、调冷却/概率/模式与动态增删黑白名单 |
 
 ## 可选内置插件：《杀戮尖塔》塔言塔语（`sts-meme`）
 
-默认关闭（`STS_MEME_ENABLED=0`）。启用后可在群聊中 0-Token 自动检测「（卡牌名）了」玩梗（反向 Trie 最长优先匹配、内置日常高频词黑名单、群级冷却/概率/黑白名单、触发榜单），并向模型开放 `sts_search_cards` 与 `sts_send_card` 两个便捷 MCP 工具：
+默认关闭（`STS_MEME_ENABLED=0`）。启用后可在群聊中 0-Token 自动检测「（卡牌名）了」与升级版「（卡牌名）+了」（兼容全角 `＋`，反向 Trie 最长优先匹配、内置日常高频词黑名单、群级冷却/概率/黑白名单、触发榜单），并向模型开放 `sts_search_cards` 与 `sts_send_card` 两个便捷 MCP 工具（均支持 `{卡牌名}+` 后缀与 `upgraded: true` 参数）：
 
-- **上下文降噪**：自动程序或 `sts_send_card` 发出的卡图在历史档案、引用索引与前置背景中均以纯文本（如 `自动程序发送了杀戮尖塔二代(v0.114.0)卡图【万事无忧】。`）记录且 `files: []`，不往 LLM 上下文注入图片。
-- **图片优先级与公私隔离**：优先读取 `BOT_DATA_DIR/sts-meme/custom-images/`（支持按 `<version>/<game>/<slug>.png` 或 `<game>/<slug>.png` 覆盖），缺图时回退到 `rendered-images/by-hash/<render_hash>.png`，再回退纯文本图鉴。本 MIT 公仓仅包含插件代码与 3 卡结构模板（[config/sts-cards.example.json](config/sts-cards.example.json)），不含游戏原版图片资产；可使用 [scripts/build-sts-cards.mjs](scripts/build-sts-cards.mjs) 从你本机正版游戏副本离线生成完整卡池与 1:1 原版风格预渲染卡图至 gitignored 的 `data/sts-meme/` 目录。
+- **上下文降噪**：自动程序或 `sts_send_card` 发出的卡图在历史档案、引用索引与前置背景中均以纯文本（如 `自动程序发送了杀戮尖塔二代(v0.114.0)卡图【耸肩无视+】。`）记录且 `files: []`，不往 LLM 上下文注入图片。
+- **图片优先级、升级卡降级与公私隔离**：原版与升级卡（`{卡牌名}+`）独立寻址——优先读取 `BOT_DATA_DIR/sts-meme/custom-images/`（升级卡支持 `<slug>__plus.png` / `<slug>_plus.png` / `<slug>+.png`），缺图时回退到 `rendered-images/by-hash/<render_hash>.png`（升级卡对应 `<render_hash_upgraded>.png`，历史 `--version` 严格按版本哈希隔离），若升级卡 PNG 尚未渲染则回退至带 `【{卡牌名}+】` 与升级数值的纯文本图鉴（绝不误发未升级卡图）。本 MIT 公仓仅包含插件代码与 3 卡结构模板（[config/sts-cards.example.json](config/sts-cards.example.json)），不含游戏原版图片资产；可使用 [scripts/build-sts-cards.mjs](scripts/build-sts-cards.mjs)（默认同时构建原版与升级绿标题/绿费 1:1 预渲染 PNG，支持 `--upgraded-only` 增量补建升级图）从你本机正版游戏副本离线生成至 gitignored 的 `data/sts-meme/` 目录。
 
 ## 许可证
 

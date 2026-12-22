@@ -758,7 +758,7 @@ export function isSafeOpenId(raw) {
 /**
  * Strict single-segment message / interaction ID validator (prevents REST path traversal).
  */
-export const SAFE_MESSAGE_ID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+export const SAFE_MESSAGE_ID_RE = /^[A-Za-z0-9._~!-]{1,256}$/;
 
 export function isSafeMessageId(raw) {
   return typeof raw === "string" && raw !== "." && SAFE_MESSAGE_ID_RE.test(raw) && !raw.includes("..");
@@ -860,6 +860,8 @@ export function buildSafeInlineKeyboard(
             throw new Error(`buttons[${rIdx}][${bIdx}] ask callback must be non-empty and <= 64 UTF-8 bytes`);
           }
           actionData = `ask:${askBody}`;
+        } else if (rawCb.toLowerCase().startsWith("vote:")) {
+          throw new Error(`buttons[${rIdx}][${bIdx}] vote: callbacks are reserved for internal group-vote cards`);
         } else {
           if (!SAFE_CALLBACK_DATA_RE.test(rawCb) || rawCb.includes("..")) {
             throw new Error(
@@ -919,6 +921,59 @@ export function buildSafeInlineKeyboard(
   }
 
   return { content: { rows } };
+}
+
+export const SAFE_VOTE_ID_RE = /^[a-z0-9]{2,12}$/i;
+
+/**
+ * Dedicated internal inline-keyboard builder for 0-token group moderation votes.
+ * Kept strictly separate from `buildSafeInlineKeyboard` so LLM `qq_send_text` can never forge `vote:` buttons.
+ */
+export function buildVoteInlineKeyboard(voteId, { includeCancel = true } = {}) {
+  const vid = String(voteId || "").trim();
+  if (!SAFE_VOTE_ID_RE.test(vid)) {
+    throw new Error(`Invalid vote id for keyboard: ${vid}`);
+  }
+  const buttons = [
+    {
+      id: `vote_y_${vid}`,
+      render_data: { label: "赞成", visited_label: "已赞成", style: 1 },
+      action: {
+        type: 1,
+        permission: { type: 2 },
+        data: `vote:y:${vid}`,
+        unsupport_tips: "当前版本暂不支持按钮，请发 /vote yes " + vid,
+      },
+    },
+    {
+      id: `vote_n_${vid}`,
+      render_data: { label: "反对", visited_label: "已反对", style: 0 },
+      action: {
+        type: 1,
+        permission: { type: 2 },
+        data: `vote:n:${vid}`,
+        unsupport_tips: "当前版本暂不支持按钮，请发 /vote no " + vid,
+      },
+    },
+  ];
+  if (includeCancel) {
+    buttons.push({
+      id: `vote_x_${vid}`,
+      render_data: { label: "终止", visited_label: "已终止", style: 3 },
+      action: {
+        type: 1,
+        permission: { type: 2 },
+        data: `vote:x:${vid}`,
+        modal: {
+          content: "确定终止整场投票？",
+          confirm_text: "终止",
+          cancel_text: "返回",
+        },
+        unsupport_tips: "当前版本暂不支持按钮，请发 /vote cancel " + vid,
+      },
+    });
+  }
+  return { content: { rows: [{ buttons }] } };
 }
 
 /**
@@ -1677,6 +1732,7 @@ export const REGISTERED_QQBOT_MCP_TOOLS = Object.freeze([
   "web_fetch",
   "sts_search_cards",
   "sts_send_card",
+  "qq_usage_report",
 ]);
 
 const SENSITIVE_HOME_TARGETS = Object.freeze([

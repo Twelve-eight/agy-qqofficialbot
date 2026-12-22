@@ -1,5 +1,5 @@
-import { extractVersionOption } from "./catalog.mjs";
-import { getCharacterLabel, getGameLabel } from "./defaults.mjs";
+import { extractUpgradeOption, extractVersionOption } from "./catalog.mjs";
+import { formatUpgradedCardName, getCharacterLabel, getGameLabel } from "./defaults.mjs";
 import { sendCardReply } from "./responder.mjs";
 import { VALID_REPLY_MODES } from "./store.mjs";
 
@@ -13,7 +13,7 @@ function formatHelpText({ isOwner = false, latestVersion = "" } = {}) {
   const verHint = latestVersion ? `（默认最新 ${latestVersion}）` : "";
   const lines = [
     "【杀戮尖塔 塔言塔语（0-Token 指令）】",
-    `- /sts <卡牌名> [--version v0.xxx.x]：查卡图/详情${verHint}，支持中英文/别名，加 1 或 2 指定初代/二代`,
+    `- /sts <卡牌名>[+] [--upgrade|-u] [--version v0.xxx.x]：查卡图/详情${verHint}，末尾加 +（或 --upgrade）查升级卡，支持中英文/别名，加 1 或 2 指定初代/二代`,
     "- /sts versions：查看已收录的杀戮尖塔2历史版本列表",
     "- /sts rank：查看本群最常触发的卡牌 Top 10 与塔批排行",
     "- /sts stats：查看本群当前开关、冷却与卡池概况",
@@ -248,9 +248,10 @@ export async function handleStsCommand({
     requestedVerLabel = resolved.version;
   }
 
-  const queryText = verOpt.query;
+  const upgOpt = extractUpgradeOption(verOpt.query);
+  const queryText = upgOpt.query;
   if (!queryText) {
-    await sendTextReply("请输入要查询的卡牌名，例如：/sts 偏差认知 或 /sts 万事无忧 --version v0.113.1");
+    await sendTextReply("请输入要查询的卡牌名，例如：/sts 耸肩无视+ 或 /sts 万事无忧 --version v0.113.1");
     return true;
   }
 
@@ -259,7 +260,11 @@ export async function handleStsCommand({
     return true;
   }
 
-  const found = activeCatalog.searchCards(queryText, { limit: 8 });
+  const found = activeCatalog.searchCards(queryText, {
+    limit: 8,
+    upgraded: upgOpt.upgradeFlag ? true : undefined,
+  });
+  const wantUpgraded = Boolean(found.upgraded);
   const st = store.getGroupState(chatKey);
 
   if (found.exact.length > 0) {
@@ -272,6 +277,7 @@ export async function handleStsCommand({
       card: primary,
       alternates,
       triggerMode: false,
+      upgraded: wantUpgraded,
       historySource: "auto",
       isHistorical,
       replyMode: st.replyMode,
@@ -295,6 +301,7 @@ export async function handleStsCommand({
       card: found.fuzzy[0],
       alternates: [],
       triggerMode: false,
+      upgraded: wantUpgraded,
       historySource: "auto",
       isHistorical,
       replyMode: st.replyMode,
@@ -312,19 +319,22 @@ export async function handleStsCommand({
 
   if (found.fuzzy.length > 1) {
     const verSuffix = requestedVerLabel ? ` --version ${requestedVerLabel}` : "";
-    const lines = [`未精确命中「${queryText}」${requestedVerLabel ? ` (${requestedVerLabel})` : ""}，你可能想查：`];
+    const shownQuery = wantUpgraded ? formatUpgradedCardName(found.baseQuery || queryText, true) : queryText;
+    const lines = [`未精确命中「${shownQuery}」${requestedVerLabel ? ` (${requestedVerLabel})` : ""}，你可能想查：`];
     found.fuzzy.forEach((c, idx) => {
       const g = c.game === "sts1" ? "1" : "2";
+      const cmdCardName = formatUpgradedCardName(c.name_zh || c.name_en, wantUpgraded && c.upgradable !== false);
       lines.push(
-        `${idx + 1}. ${c.name_zh || c.name_en}${c.name_en && c.name_zh ? ` (${c.name_en})` : ""} [${getGameLabel(c.game)} · ${getCharacterLabel(c.character)}] → /sts ${c.name_zh || c.name_en} ${g}${verSuffix}`
+        `${idx + 1}. ${c.name_zh || c.name_en}${c.name_en && c.name_zh ? ` (${c.name_en})` : ""} [${getGameLabel(c.game)} · ${getCharacterLabel(c.character)}] → /sts ${cmdCardName} ${g}${verSuffix}`
       );
     });
     await sendTextReply(lines.join("\n"));
     return true;
   }
 
+  const missLabel = wantUpgraded ? formatUpgradedCardName(found.baseQuery || queryText, true) : queryText;
   await sendTextReply(
-    `在${requestedVerLabel ? `版本 ${requestedVerLabel} 中` : "当前卡池中"}没有找到与「${queryText}」相关的《杀戮尖塔》卡牌。`
+    `在${requestedVerLabel ? `版本 ${requestedVerLabel} 中` : "当前卡池中"}没有找到与「${missLabel}」相关的《杀戮尖塔》卡牌。`
   );
   return true;
 }

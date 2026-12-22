@@ -4,6 +4,7 @@ import { isPathInsideDir } from "../../security.mjs";
 import {
   computeDefaultAutoTrigger,
   DEFAULT_CARD_ALIASES,
+  formatUpgradedCardName,
   getCharacterLabel,
   LE_ALLOWED_AFTER_RE,
   LE_COMPOUND_NEXT_CHARS,
@@ -61,6 +62,75 @@ export function extractVersionOption(rawArgs) {
   };
 }
 
+/**
+ * Extract `--upgrade` / `-u` flags anywhere in a command or query string.
+ * Returns `{ query, upgradeFlag }`.
+ */
+export function extractUpgradeOption(rawArgs) {
+  const input = String(rawArgs || "").trim();
+  if (!input) return { query: "", upgradeFlag: false };
+
+  let upgradeFlag = false;
+  let rest = input;
+  const flagRe = /(?:^|\s)(?:--upgrade|-u)(?=\s|$)/i;
+  while (flagRe.test(rest)) {
+    upgradeFlag = true;
+    rest = rest.replace(flagRe, " ").trim();
+  }
+  return {
+    query: rest.replace(/\s+/g, " ").trim(),
+    upgradeFlag,
+  };
+}
+
+/**
+ * Separate upgraded intent (`+` / fullwidth `＋` / `--upgrade` / `-u` / explicit `upgraded` override)
+ * from the base lookup query without mutating `normalizeSearchKey`.
+ * Handles generation selectors both before and after `+` (e.g. `耸肩无视+`, `耸肩无视＋`,
+ * `Shrug It Off+`, `1 耸肩无视+`, `耸肩无视+ 1`, `耸肩无视 1+`, `sts2:SHRUG_IT_OFF+`).
+ */
+export function parseCardQueryIntent(rawInput, { upgradedOverride = undefined } = {}) {
+  const raw = String(rawInput || "").trim();
+  if (!raw) {
+    return {
+      rawQuery: "",
+      baseQuery: "",
+      upgraded: typeof upgradedOverride === "boolean" ? upgradedOverride : false,
+      hasPlusSuffix: false,
+      upgradeFlag: false,
+    };
+  }
+
+  const { query: withoutFlag, upgradeFlag } = extractUpgradeOption(raw);
+  const nfkc = withoutFlag.normalize("NFKC").trim();
+
+  let baseQuery = withoutFlag;
+  let hasPlusSuffix = false;
+
+  // Case A: trailing `+` before a trailing generation selector, e.g. `耸肩无视+ 1` or `耸肩无视＋ sts2`
+  const plusBeforeGen = nfkc.match(/^(.+?)\+\s+((?:sts)?[12])$/i);
+  if (plusBeforeGen && plusBeforeGen[1].trim()) {
+    baseQuery = `${plusBeforeGen[1].trim()} ${plusBeforeGen[2].trim()}`;
+    hasPlusSuffix = true;
+  } else if (nfkc.endsWith("+")) {
+    // Case B: trailing `+` / `＋` at the end of the query, e.g. `耸肩无视+`, `Shrug It Off+`, `耸肩无视 1+`
+    const stripped = nfkc.slice(0, -1).trim();
+    baseQuery = stripped;
+    hasPlusSuffix = true;
+  }
+
+  const detectedUpgraded = upgradeFlag || hasPlusSuffix;
+  const upgraded = typeof upgradedOverride === "boolean" ? upgradedOverride : detectedUpgraded;
+
+  return {
+    rawQuery: withoutFlag,
+    baseQuery,
+    upgraded,
+    hasPlusSuffix,
+    upgradeFlag,
+  };
+}
+
 function normalizeSearchKey(raw) {
   return String(raw || "")
     .normalize("NFKC")
@@ -108,15 +178,40 @@ function normalizeCardEntry(raw, index, fallbackVersion = "") {
       : raw.is_x_star_cost
         ? "X"
         : null;
+  const starCostUpgraded =
+    raw.star_cost_upgraded !== undefined && raw.star_cost_upgraded !== null
+      ? raw.star_cost_upgraded
+      : null;
   const description = String(raw.description || raw.description_zh || "").trim();
   const descriptionUpgraded = String(raw.description_upgraded || raw.upgrade_description || "").trim();
   const descriptionEn = String(raw.description_en || "").trim();
   const keywords = Array.isArray(raw.keywords)
     ? raw.keywords.map((k) => String(k || "").trim()).filter(Boolean)
     : [];
+  const hasUpgradeDiff =
+    Boolean(descriptionUpgraded) ||
+    (costUpgraded !== null && costUpgraded !== cost) ||
+    (starCostUpgraded !== null && starCostUpgraded !== starCost);
+  const nonUpgradableKind =
+    type === "curse" ||
+    type === "status" ||
+    type === "quest" ||
+    rarity === "curse" ||
+    rarity === "status" ||
+    rarity === "quest";
+  const upgradable =
+    typeof raw.upgradable === "boolean"
+      ? raw.upgradable
+      : nonUpgradableKind
+        ? hasUpgradeDiff
+        : true;
   const renderHash =
     typeof raw.render_hash === "string" && /^[a-f0-9]{8,64}$/i.test(raw.render_hash.trim())
       ? raw.render_hash.trim().toLowerCase()
+      : "";
+  const renderHashUpgraded =
+    typeof raw.render_hash_upgraded === "string" && /^[a-f0-9]{8,64}$/i.test(raw.render_hash_upgraded.trim())
+      ? raw.render_hash_upgraded.trim().toLowerCase()
       : "";
 
   // Aliases: merge JSON aliases + built-in curated aliases
@@ -162,13 +257,17 @@ function normalizeCardEntry(raw, index, fallbackVersion = "") {
     cost,
     cost_upgraded: costUpgraded,
     star_cost: starCost,
+    star_cost_upgraded: starCostUpgraded,
+    upgradable,
     description,
     description_upgraded: descriptionUpgraded,
     description_en: descriptionEn,
     keywords,
     auto_trigger: autoTrigger,
     render_hash: renderHash,
+    render_hash_upgraded: renderHashUpgraded,
     image: typeof raw.image === "string" ? raw.image.trim() : "",
+    image_upgraded: typeof raw.image_upgraded === "string" ? raw.image_upgraded.trim() : "",
   };
 }
 
@@ -296,6 +395,7 @@ export function createCardCatalog(rawCards = [], { defaultGame = "sts2", catalog
     uidNorm: normalizeSearchKey(card.uid),
     charNorm: normalizeSearchKey(`${card.character} ${getCharacterLabel(card.character)}`),
     descNorm: normalizeSearchKey(card.description),
+    descUpgNorm: normalizeSearchKey(card.description_upgraded),
   }));
 
   function pickPreferredCard(cardList, preferredOverride = null) {
@@ -363,43 +463,65 @@ export function createCardCatalog(rawCards = [], { defaultGame = "sts2", catalog
         if (!LE_ALLOWED_AFTER_RE.test(nextChar)) continue;
       }
 
-      let node = reverseTrie;
       let longestAtThisLe = null;
 
-      for (let j = i - 1; j >= 0 && i - j <= MAX_TERM_LENGTH; j--) {
-        const nextNode = node.children.get(lowerChars[j]);
-        if (!nextNode) break;
-        node = nextNode;
+      const scanTrieFrom = (endIdx, isPlus) => {
+        let node = reverseTrie;
+        for (let j = endIdx; j >= 0 && endIdx - j + 1 <= MAX_TERM_LENGTH; j--) {
+          const nextNode = node.children.get(lowerChars[j]);
+          if (!nextNode) break;
+          node = nextNode;
 
-        if (node.terms && node.terms.length > 0) {
-          for (const grp of node.terms) {
-            if (
-              !isTermAllowedForAutoTrigger(grp, {
-                groupBlacklist,
-                groupWhitelist,
-                globalBlacklist,
-              })
-            ) {
-              continue;
-            }
-            const termLen = i - j;
-            if (!longestAtThisLe || termLen > longestAtThisLe.termLen) {
-              longestAtThisLe = {
-                grp,
-                termLen,
-                startIdx: j,
-                leIndex: i,
-              };
+          if (node.terms && node.terms.length > 0) {
+            for (const grp of node.terms) {
+              if (
+                !isTermAllowedForAutoTrigger(grp, {
+                  groupBlacklist,
+                  groupWhitelist,
+                  globalBlacklist,
+                })
+              ) {
+                continue;
+              }
+              if (isPlus) {
+                const candidate = pickPreferredCard(grp.cards, preferredGameOverride);
+                if (!candidate?.upgradable && !grp.cards.some((c) => c.upgradable)) {
+                  continue;
+                }
+              }
+              const termLen = endIdx - j + 1;
+              const spanLen = i - j;
+              if (
+                !longestAtThisLe ||
+                spanLen > longestAtThisLe.spanLen ||
+                (spanLen === longestAtThisLe.spanLen && !isPlus && longestAtThisLe.upgraded)
+              ) {
+                longestAtThisLe = {
+                  grp,
+                  termLen,
+                  spanLen,
+                  startIdx: j,
+                  leIndex: i,
+                  upgraded: isPlus,
+                };
+              }
             }
           }
         }
+      };
+
+      // 1. Scan literal card/alias terms right before "了"
+      scanTrieFrom(i - 1, false);
+      // 2. Scan upgraded "{卡牌名}+了" / "{别名}＋了" (NFKC already normalized fullwidth ＋ -> +)
+      if (i >= 2 && chars[i - 1] === "+") {
+        scanTrieFrom(i - 2, true);
       }
 
       if (longestAtThisLe) {
         if (
           !bestMatch ||
-          longestAtThisLe.termLen > bestMatch.termLen ||
-          (longestAtThisLe.termLen === bestMatch.termLen && longestAtThisLe.leIndex > bestMatch.leIndex)
+          longestAtThisLe.spanLen > bestMatch.spanLen ||
+          (longestAtThisLe.spanLen === bestMatch.spanLen && longestAtThisLe.leIndex > bestMatch.leIndex)
         ) {
           bestMatch = longestAtThisLe;
         }
@@ -407,14 +529,26 @@ export function createCardCatalog(rawCards = [], { defaultGame = "sts2", catalog
     }
 
     if (!bestMatch) return null;
-    const card = pickPreferredCard(bestMatch.grp.cards, preferredGameOverride);
+    const eligibleCards = bestMatch.upgraded
+      ? bestMatch.grp.cards.filter((c) => c.upgradable)
+      : bestMatch.grp.cards;
+    const card = pickPreferredCard(
+      eligibleCards.length > 0 ? eligibleCards : bestMatch.grp.cards,
+      preferredGameOverride
+    );
     if (!card) return null;
-    const alternates = bestMatch.grp.cards.filter((c) => c.uid !== card.uid);
+    const alternates = (eligibleCards.length > 0 ? eligibleCards : bestMatch.grp.cards).filter(
+      (c) => c.uid !== card.uid
+    );
     const excerptStart = Math.max(0, bestMatch.startIdx - 4);
     const excerptEnd = Math.min(chars.length, bestMatch.leIndex + 6);
 
     return {
-      matchedTerm: bestMatch.grp.term,
+      matchedTerm: bestMatch.upgraded
+        ? formatUpgradedCardName(bestMatch.grp.term, true)
+        : bestMatch.grp.term,
+      baseTerm: bestMatch.grp.term,
+      upgraded: Boolean(bestMatch.upgraded),
       card,
       alternates,
       leIndex: bestMatch.leIndex,
@@ -425,57 +559,107 @@ export function createCardCatalog(rawCards = [], { defaultGame = "sts2", catalog
   /**
    * Search cards for `/sts <query>` and `sts_search_cards` / `sts_send_card`.
    */
-  function searchCards(rawQuery, { limit = 8, game = "", includeDescription = false } = {}) {
-    let q = String(rawQuery || "").trim();
-    if (!q) return { gameFilter: null, exact: [], fuzzy: [] };
-
-    let gameFilter = VALID_GAMES.has(String(game || "").toLowerCase()) ? String(game).toLowerCase() : null;
-    if (!gameFilter) {
-      const prefixMatch = q.match(/^(?:sts)?([12])\s+(.+)$/i);
-      const suffixMatch = !prefixMatch ? q.match(/^(.+?)\s+(?:sts)?([12])$/i) : null;
-      const colonMatch = !prefixMatch && !suffixMatch ? q.match(/^(sts[12]):(.+)$/i) : null;
-
-      if (prefixMatch) {
-        gameFilter = `sts${prefixMatch[1]}`;
-        q = prefixMatch[2].trim();
-      } else if (suffixMatch) {
-        gameFilter = `sts${suffixMatch[2]}`;
-        q = suffixMatch[1].trim();
-      } else if (colonMatch) {
-        gameFilter = colonMatch[1].toLowerCase();
-        q = colonMatch[2].trim();
-      }
+  function searchCards(
+    rawQuery,
+    { limit = 8, game = "", includeDescription = false, upgraded: upgradedOverride = undefined } = {}
+  ) {
+    const intent = parseCardQueryIntent(rawQuery, { upgradedOverride });
+    let q = intent.rawQuery;
+    if (!q) {
+      return { gameFilter: null, upgraded: intent.upgraded, baseQuery: "", exact: [], fuzzy: [] };
     }
 
-    const norm = normalizeSearchKey(q);
-    if (!norm) return { gameFilter, exact: [], fuzzy: [] };
+    const splitGameFilter = (inputStr) => {
+      let rest = String(inputStr || "").trim();
+      let gf = VALID_GAMES.has(String(game || "").toLowerCase()) ? String(game).toLowerCase() : null;
+      if (!gf && rest) {
+        const prefixMatch = rest.match(/^(?:sts)?([12])\s+(.+)$/i);
+        const suffixMatch = !prefixMatch ? rest.match(/^(.+?)\s+(?:sts)?([12])$/i) : null;
+        const colonMatch = !prefixMatch && !suffixMatch ? rest.match(/^(sts[12]):(.+)$/i) : null;
 
-    const filterByGame = (list) => (gameFilter ? list.filter((c) => c.game === gameFilter) : list);
-
-    const exactList = [];
-    const seen = new Set();
-    const pushUnique = (target, c) => {
-      if (!seen.has(c.uid)) {
-        seen.add(c.uid);
-        target.push(c);
+        if (prefixMatch) {
+          gf = `sts${prefixMatch[1]}`;
+          rest = prefixMatch[2].trim();
+        } else if (suffixMatch) {
+          gf = `sts${suffixMatch[2]}`;
+          rest = suffixMatch[1].trim();
+        } else if (colonMatch) {
+          gf = colonMatch[1].toLowerCase();
+          rest = colonMatch[2].trim();
+        }
       }
+      return { gf, rest };
     };
 
-    const rawUidHit = byUid.get(q) || (gameFilter ? byUid.get(`${gameFilter}:${q}`) : null);
-    if (rawUidHit && (!gameFilter || rawUidHit.game === gameFilter)) {
-      pushUnique(exactList, rawUidHit);
-    }
+    const findExactForTerm = (termStr, gf) => {
+      const termNorm = normalizeSearchKey(termStr);
+      if (!termNorm) return [];
+      const filterByGame = (list) => (gf ? list.filter((c) => c.game === gf) : list);
+      const list = [];
+      const seen = new Set();
+      const pushUnique = (c) => {
+        if (!seen.has(c.uid)) {
+          seen.add(c.uid);
+          list.push(c);
+        }
+      };
 
-    for (const map of [byNameZh, byNameEn, byAlias]) {
-      const hits = map.get(norm);
-      if (hits) {
-        for (const c of filterByGame(hits)) pushUnique(exactList, c);
+      const rawUidHit = byUid.get(termStr) || (gf ? byUid.get(`${gf}:${termStr}`) : null);
+      if (rawUidHit && (!gf || rawUidHit.game === gf)) {
+        pushUnique(rawUidHit);
+      }
+
+      for (const map of [byNameZh, byNameEn, byAlias]) {
+        const hits = map.get(termNorm);
+        if (hits) {
+          for (const c of filterByGame(hits)) pushUnique(c);
+        }
+      }
+      if (list.length > 0) sortCardsByPref(list);
+      return list;
+    };
+
+    // Guard: if a card's actual canonical name/alias/uid contains a trailing `+` (e.g. "C++"),
+    // check the un-stripped literal string first!
+    // - When neither `--upgrade`/`-u` nor `upgradedOverride` was supplied: `"C++"` resolves to base `"C++"` (`upgraded: false`), whereas `"C+++"` falls through to `baseQuery = "C++"` (`upgraded: true`).
+    // - When `--upgrade`/`-u` or `upgradedOverride` WAS supplied (e.g. `searchCards("C++", { upgraded: true })` or `/sts C++ --upgrade`): `"C++"` resolves to `"C++"` with `upgraded: intent.upgraded`!
+    if (intent.hasPlusSuffix) {
+      const litSplit = splitGameFilter(intent.rawQuery);
+      const literalExact = findExactForTerm(litSplit.rest, litSplit.gf);
+      if (literalExact.length > 0) {
+        const litUpgraded =
+          typeof upgradedOverride === "boolean"
+            ? upgradedOverride
+            : Boolean(intent.upgradeFlag);
+        return {
+          gameFilter: litSplit.gf,
+          upgraded: litUpgraded,
+          baseQuery: litSplit.rest,
+          exact: literalExact.slice(0, limit),
+          fuzzy: [],
+        };
       }
     }
 
+    const baseSplit = splitGameFilter(intent.baseQuery);
+    const gameFilter = baseSplit.gf;
+    q = baseSplit.rest;
+    const effectiveUpgraded = intent.upgraded;
+
+    const norm = normalizeSearchKey(q);
+    if (!norm) {
+      return { gameFilter, upgraded: effectiveUpgraded, baseQuery: q, exact: [], fuzzy: [] };
+    }
+
+    const exactList = findExactForTerm(q, gameFilter);
     if (exactList.length > 0) {
-      sortCardsByPref(exactList);
-      return { gameFilter, exact: exactList.slice(0, limit), fuzzy: [] };
+      return {
+        gameFilter,
+        upgraded: effectiveUpgraded,
+        baseQuery: q,
+        exact: exactList.slice(0, limit),
+        fuzzy: [],
+      };
     }
 
     const scored = [];
@@ -495,7 +679,9 @@ export function createCardCatalog(rawCards = [], { defaultGame = "sts2", catalog
 
       if (includeDescription) {
         if (rec.charNorm.includes(norm)) score = Math.max(score, 35);
-        if (rec.descNorm.includes(norm)) score = Math.max(score, 25);
+        if (rec.descNorm.includes(norm) || (rec.descUpgNorm && rec.descUpgNorm.includes(norm))) {
+          score = Math.max(score, 25);
+        }
       }
 
       if (score > 0) {
@@ -513,6 +699,8 @@ export function createCardCatalog(rawCards = [], { defaultGame = "sts2", catalog
 
     return {
       gameFilter,
+      upgraded: effectiveUpgraded,
+      baseQuery: q,
       exact: [],
       fuzzy: scored.slice(0, limit).map((x) => x.card),
     };
