@@ -1215,3 +1215,111 @@ test("GOV10: real QQ ROBOT1.0_...!! (>128 chars) message IDs pass validation, re
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("GOV11: dual GROUP_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE events preserve alias msgIdx for /vote recall", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "qqbot-gov11-"));
+  const sent = [];
+  const bot = {
+    async sendText(target, content) {
+      sent.push({ target, content });
+      return { id: `ROBOT1.0_gov11_${sent.length}!!` };
+    },
+    async sendMarkdown(target, content) {
+      sent.push({ target, content, md: true });
+      return { id: `ROBOT1.0_gov11_md_${sent.length}!!` };
+    },
+    async recallMessage() {
+      return { ok: true };
+    },
+    on() {},
+    start() {},
+    stop() {},
+  };
+  const app = await createBotApp({
+    env: {
+      QQBOT_APP_ID: "1000000000",
+      QQBOT_APP_SECRET: "dummy-secret",
+      BOT_DATA_DIR: path.join(tmpDir, "data"),
+      BOT_WORKSPACE_DIR: path.join(tmpDir, "ws"),
+      OWNER_OPENIDS: "OWNER_11",
+      ALLOW_ALL_GROUPS: "1",
+      GROUP_VOTE_ENABLED: "1",
+      GROUP_VOTE_ALLOW_UNMENTIONED_CMD: "1",
+      SANDBOX_PREFLIGHT: "0",
+      MCP_HOST: "127.0.0.1",
+    },
+    mcpPort: 0,
+    bot,
+    spawnAgyProcess: () => { throw new Error("LLM disabled in GOV11"); },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  try {
+    // Enable vote in GRP_11
+    await app.handleIncomingMessage({}, {
+      kind: "group",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      groupOpenid: "GRP_11",
+      senderId: "OWNER_11",
+      senderName: "Owner",
+      mentionedBot: true,
+      messageId: "ROBOT1.0_on_11!!",
+      msgIdx: "REFIDX_ON_PRIMARY",
+      content: "/vote on",
+      replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_on_11!!" },
+      raw: { author: { member_openid: "OWNER_11", member_role: "owner" } },
+    });
+    // Target message arrives twice with same messageId but DIFFERENT msgIdx values
+    await app.handleIncomingMessage({}, {
+      kind: "group",
+      rawEventType: "GROUP_MESSAGE_CREATE",
+      groupOpenid: "GRP_11",
+      senderId: "MEMBER_11",
+      senderName: "Member",
+      mentionedBot: true,
+      messageId: "ROBOT1.0_dup_11!!",
+      msgIdx: "REFIDX_DUP_FIRST",
+      content: "<@!1000000000> hello",
+      replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_dup_11!!" },
+      raw: { author: { member_openid: "MEMBER_11", member_role: "member" } },
+    });
+    await app.handleIncomingMessage({}, {
+      kind: "group",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      groupOpenid: "GRP_11",
+      senderId: "MEMBER_11",
+      senderName: "Member",
+      mentionedBot: true,
+      messageId: "ROBOT1.0_dup_11!!",
+      msgIdx: "REFIDX_DUP_SECOND",
+      content: "hello",
+      replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_dup_11!!" },
+      raw: { author: { member_openid: "MEMBER_11", member_role: "member" } },
+    });
+    sent.length = 0;
+    // Quote the SECOND (deduped) msgIdx when invoking /vote recall
+    await app.handleIncomingMessage({}, {
+      kind: "group",
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      groupOpenid: "GRP_11",
+      senderId: "INIT_11",
+      senderName: "Initiator",
+      mentionedBot: true,
+      messageId: "ROBOT1.0_recall_11!!",
+      msgIdx: "REFIDX_RECALL_11",
+      msgType: 103,
+      refMsgIdx: "REFIDX_DUP_SECOND",
+      msgElements: [{ message_type: 103, msg_idx: "REFIDX_DUP_SECOND", content: "hello" }],
+      content: "/vote recall",
+      replyTarget: { scope: "group", targetId: "GRP_11", msgId: "ROBOT1.0_recall_11!!" },
+      raw: {
+        author: { member_openid: "INIT_11", member_role: "member" },
+        message_scene: { ext: ["ref_msg_idx=REFIDX_DUP_SECOND", "msg_idx=REFIDX_RECALL_11"] },
+      },
+    });
+    assert.equal(app.groupVoteManager.getActiveVoteCount(), 1, `expected recall vote created, got sent=${JSON.stringify(sent)}`);
+    assert.ok(!sent.some((s) => s.content.includes("请引用需要撤回的消息")));
+  } finally {
+    await app.shutdown({ exitProcess: false });
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

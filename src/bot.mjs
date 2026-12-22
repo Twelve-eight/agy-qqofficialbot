@@ -2564,8 +2564,26 @@ export async function createBotApp(options = {}) {
     refByMessageId.clear();
     for (const e of refIndexList) {
       if (e.msgIdx) refByMsgIdx.set(e.msgIdx, e);
+      if (Array.isArray(e.altMsgIdxs)) {
+        for (const alt of e.altMsgIdxs) {
+          if (alt) refByMsgIdx.set(alt, e);
+        }
+      }
       if (e.messageId) refByMessageId.set(e.messageId, e);
     }
+  }
+
+  function addAliasMsgIdx(entry, cleanIdx) {
+    if (!entry || !cleanIdx) return false;
+    if (!entry.msgIdx) {
+      entry.msgIdx = cleanIdx;
+      return true;
+    }
+    if (entry.msgIdx === cleanIdx) return false;
+    if (!Array.isArray(entry.altMsgIdxs)) entry.altMsgIdxs = [];
+    if (entry.altMsgIdxs.includes(cleanIdx) || entry.altMsgIdxs.length >= 4) return false;
+    entry.altMsgIdxs.push(cleanIdx);
+    return true;
   }
 
   try {
@@ -2627,7 +2645,7 @@ export async function createBotApp(options = {}) {
     const cleanText = sanitizePromptText(text || "", 1500);
 
     if (existing && existing.chatKey === String(chatKey || "")) {
-      if (cleanIdx) existing.msgIdx = cleanIdx;
+      addAliasMsgIdx(existing, cleanIdx);
       if (cleanMid) existing.messageId = cleanMid;
       if (cleanText && !existing.text) existing.text = cleanText;
       if (cleanSenderOpenId && !existing.senderOpenId) existing.senderOpenId = cleanSenderOpenId;
@@ -2635,6 +2653,11 @@ export async function createBotApp(options = {}) {
       if (suppressAttachments) existing.suppressAttachments = true;
       if (cleanFiles.length > 0 && (!existing.files || existing.files.length === 0)) existing.files = cleanFiles;
       if (existing.msgIdx) refByMsgIdx.set(existing.msgIdx, existing);
+      if (Array.isArray(existing.altMsgIdxs)) {
+        for (const alt of existing.altMsgIdxs) {
+          if (alt) refByMsgIdx.set(alt, existing);
+        }
+      }
       if (existing.messageId) refByMessageId.set(existing.messageId, existing);
       scheduleSaveRefIndex();
       return;
@@ -2661,6 +2684,11 @@ export async function createBotApp(options = {}) {
     while (refIndexList.length > MAX_REF_INDEX_ENTRIES) {
       const old = refIndexList.shift();
       if (old?.msgIdx && refByMsgIdx.get(old.msgIdx) === old) refByMsgIdx.delete(old.msgIdx);
+      if (Array.isArray(old?.altMsgIdxs)) {
+        for (const alt of old.altMsgIdxs) {
+          if (alt && refByMsgIdx.get(alt) === old) refByMsgIdx.delete(alt);
+        }
+      }
       if (old?.messageId && refByMessageId.get(old.messageId) === old) refByMessageId.delete(old.messageId);
     }
     scheduleSaveRefIndex();
@@ -2967,9 +2995,12 @@ export async function createBotApp(options = {}) {
     const cleanIdx = typeof entry.msgIdx === "string" ? entry.msgIdx.trim() : "";
     if (!cleanMid && !cleanIdx) return;
     const prev = ring.find(
-      (x) => (cleanMid && x.messageId === cleanMid) || (cleanIdx && x.msgIdx === cleanIdx)
+      (x) =>
+        (cleanMid && x.messageId === cleanMid) ||
+        (cleanIdx && (x.msgIdx === cleanIdx || (Array.isArray(x.altMsgIdxs) && x.altMsgIdxs.includes(cleanIdx))))
     );
     if (prev) {
+      addAliasMsgIdx(prev, cleanIdx);
       if (entry.text && !prev.text) prev.text = entry.text;
       if (entry.memberRole && !prev.memberRole) prev.memberRole = entry.memberRole;
       if (entry.senderOpenId && !prev.senderOpenId) prev.senderOpenId = entry.senderOpenId;
@@ -3021,6 +3052,31 @@ export async function createBotApp(options = {}) {
     return keys;
   }
 
+  function registerMsgIdxAlias(chatKey, messageId, msgIdx, rawEventType = "") {
+    const cleanMid = typeof messageId === "string" ? messageId.trim() : "";
+    const cleanIdx = typeof msgIdx === "string" ? msgIdx.trim() : "";
+    if (!cleanMid || !cleanIdx) return;
+    let added = false;
+    const refRec = refByMessageId.get(cleanMid);
+    if (refRec && refRec.chatKey === chatKey && addAliasMsgIdx(refRec, cleanIdx)) {
+      refByMsgIdx.set(cleanIdx, refRec);
+      scheduleSaveRefIndex();
+      added = true;
+    }
+    const ring = modRingByChat.get(chatKey);
+    if (ring) {
+      for (let i = ring.length - 1; i >= 0; i--) {
+        if (ring[i].messageId === cleanMid) {
+          if (addAliasMsgIdx(ring[i], cleanIdx)) added = true;
+          break;
+        }
+      }
+    }
+    if (added) {
+      logger.log(`[REF_ALIAS] chat=${chatKey} evt=${rawEventType || "?"} mid=${cleanMid.slice(-8)} altIdx=${cleanIdx.slice(0, 24)}`);
+    }
+  }
+
   function lookupModEntryForMessage(msg, chatKey) {
     const refKeys = extractRefKeysFromMessage(msg);
     if (refKeys.length === 0) return null;
@@ -3028,7 +3084,13 @@ export async function createBotApp(options = {}) {
     for (const refKey of refKeys) {
       if (ring) {
         for (let i = ring.length - 1; i >= 0; i--) {
-          if (ring[i].msgIdx === refKey || ring[i].messageId === refKey) return ring[i];
+          if (
+            ring[i].msgIdx === refKey ||
+            ring[i].messageId === refKey ||
+            (Array.isArray(ring[i].altMsgIdxs) && ring[i].altMsgIdxs.includes(refKey))
+          ) {
+            return ring[i];
+          }
         }
       }
       const stored = refByMsgIdx.get(refKey) || refByMessageId.get(refKey) || null;
@@ -6098,14 +6160,19 @@ export async function createBotApp(options = {}) {
       return;
     }
 
-    const wasMentioned = isBotMentioned(msg);
-    const dedup = checkMessageDedup(msg.messageId, wasMentioned);
-    if (dedup.duplicate) return;
-
     const chatKey =
       msg.kind === "group"
         ? `group:${groupId}`
         : `c2c:${primarySenderId || msg.replyTarget.targetId}`;
+
+    const wasMentioned = isBotMentioned(msg);
+    const dedup = checkMessageDedup(msg.messageId, wasMentioned);
+    if (dedup.duplicate) {
+      if (msg.kind === "group" && msg.messageId && msg.msgIdx) {
+        registerMsgIdxAlias(chatKey, msg.messageId, msg.msgIdx, msg.rawEventType);
+      }
+      return;
+    }
 
     const rawText = (msg.content || "")
       .replace(/<@!?[^>]+>[\s\u00a0\u2005\u200b-\u200d\ufeff]*/g, "")
@@ -6124,6 +6191,9 @@ export async function createBotApp(options = {}) {
     recordKnownChat(chatKey, { clearRemoved: true });
 
     if (dedup.upgraded && msg.messageId) {
+      if (msg.kind === "group" && msg.msgIdx) {
+        registerMsgIdxAlias(chatKey, msg.messageId, msg.msgIdx, msg.rawEventType);
+      }
       // Cancel deferred unmentioned /link revocation when matching GROUP_AT_MESSAGE_CREATE arrives (fixes Goldfish M4)
       const pendingRevoke = pendingLinkRevokes.get(msg.messageId);
       if (pendingRevoke) {

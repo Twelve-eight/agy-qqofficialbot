@@ -1337,8 +1337,12 @@ export function createGroupVoteManager({
 
       if (sub === "recall") {
         if (!quotedModEntry || !isSafeMessageId(quotedModEntry.messageId)) {
+          const extArr = Array.isArray(msg?.raw?.message_scene?.ext) ? msg.raw.message_scene.ext : [];
+          const extRefKv = extArr.find((x) => typeof x === "string" && x.startsWith("ref_msg_idx="));
+          const extRefVal = extRefKv ? extRefKv.slice("ref_msg_idx=".length).trim() : "";
+          const el0Idx = String(msg?.msgElements?.[0]?.msg_idx || "").trim();
           logger.log(
-            `[GROUP_VOTE] recall missing quote ref chat=${chatKey} msgType=${msg?.msgType ?? "?"} refPrefix=${String(msg?.refMsgIdx || "").slice(0, 24)} refLen=${String(msg?.refMsgIdx || "").length} el0IdxPrefix=${String(msg?.msgElements?.[0]?.msg_idx || "").slice(0, 24)} el0Len=${String(msg?.msgElements?.[0]?.msg_idx || "").length} el0ContentLen=${String(msg?.msgElements?.[0]?.content || "").length} extKeys=${Array.isArray(msg?.raw?.message_scene?.ext) ? msg.raw.message_scene.ext.map((x) => String(x).split("=")[0]).join(",") : ""} rawRefHit=${quotedModEntry ? "no_mid" : "null"}`
+            `[GROUP_VOTE] recall missing quote ref chat=${chatKey} msgType=${msg?.msgType ?? "?"} refPrefix=${String(msg?.refMsgIdx || "").slice(0, 24)} refLen=${String(msg?.refMsgIdx || "").length} el0IdxPrefix=${el0Idx.slice(0, 24)} el0Len=${el0Idx.length} extRefDiff=${extRefVal && el0Idx ? (extRefVal !== el0Idx ? 1 : 0) : -1} el0ContentLen=${String(msg?.msgElements?.[0]?.content || "").length} extKeys=${extArr.map((x) => String(x).split("=")[0]).join(",")} rawRefHit=${quotedModEntry ? "no_mid" : "null"}`
           );
           await sendPlainNotice(msg.replyTarget, chatKey, "请引用需要撤回的消息再发 /vote recall。");
           return true;
